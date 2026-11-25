@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "http": {"listen": "127.0.0.1:8088", "request_timeout": "10s", "max_body_bytes": 16777216},
+  "receipt": {"key_id": "local-v1"},
+  "probe": {
+    "conservative_datagram": 576,
+    "ceiling_datagram": 4096,
+    "loss_retries": 2,
+    "maximum_attempts": 32,
+    "evidence_ttl": "10m",
+    "receipt_max_age": "1m",
+    "attempt_timeout": "250ms",
+    "growth_numerator": 3,
+    "growth_denominator": 2,
+    "minimum_step": 64
+  },
+  "assembly": {
+    "max_messages": 128,
+    "max_buffered_bytes": 67108864,
+    "max_message_bytes": 16777216,
+    "max_frames_per_message": 65536,
+    "idle_timeout": "2m",
+    "completed_keep_time": "10m"
+  },
+  "journal": {},
+  "routes": [
+    {
+      "route_id": "loop-a",
+      "source": "127.0.0.1:41000",
+      "target": "127.0.0.1:42000",
+      "family": "ipv4",
+      "max_datagram": 1437,
+      "transport_header": 8,
+      "application_header": 36,
+      "evidence_ttl": "10m",
+      "actions": [{"attempt": 2, "action": "drop"}]
+    }
+  ]
+}

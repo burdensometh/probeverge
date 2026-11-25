@@ -1,0 +1,4 @@
+/bin/
+/var/
+*.out
+coverage.txt
