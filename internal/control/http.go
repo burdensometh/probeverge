@@ -40,6 +40,8 @@ func (a API) Handler() (http.Handler, error) {
 	mux.HandleFunc("POST /v1/routes/transition", a.transitionRoute)
 	mux.HandleFunc("POST /v1/probes", a.measure)
 	mux.HandleFunc("POST /v1/fragments", a.split)
+	mux.HandleFunc("POST /v1/streams", a.stream)
+	mux.HandleFunc("POST /v1/streams/deliver", a.streamDeliver)
 	mux.HandleFunc("POST /v1/deliveries", a.deliver)
 	mux.HandleFunc("POST /v1/assemblies/accept", a.accept)
 	mux.HandleFunc("GET /v1/assemblies/{id}", a.message)
@@ -52,10 +54,17 @@ func (a API) Handler() (http.Handler, error) {
 
 func (a API) withMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithTimeout(r.Context(), a.RequestTimeout)
-		defer cancel()
-		w.Header().Set("Content-Type", "application/json")
-		next.ServeHTTP(w, r.WithContext(ctx))
+		// Streams are intentionally long-lived: bounding them with the request
+		// timeout would cut a slow downstream mid-message. They still stop on
+		// client cancellation through r.Context(). The stream handlers choose
+		// their own content type: JSON for an error, NDJSON once streaming starts.
+		if !strings.HasPrefix(r.URL.Path, "/v1/streams") {
+			ctx, cancel := context.WithTimeout(r.Context(), a.RequestTimeout)
+			defer cancel()
+			r = r.WithContext(ctx)
+			w.Header().Set("Content-Type", "application/json")
+		}
+		next.ServeHTTP(w, r)
 	})
 }
 
@@ -178,6 +187,105 @@ func (a API) deliver(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, delivery)
+}
+
+func (a API) stream(w http.ResponseWriter, r *http.Request) {
+	a.serveStream(w, r, false)
+}
+
+func (a API) streamDeliver(w http.ResponseWriter, r *http.Request) {
+	a.serveStream(w, r, true)
+}
+
+// serveStream writes ordered NDJSON events: a prepared summary first, then one
+// frame per record, and for delivery one receipt per accepted frame followed by
+// a completion record. The response is flushed after every event, so a slow
+// reader throttles frame creation through the synchronous sink. Client
+// disconnects cancel r.Context(), which stops the splitter and removes its
+// spool.
+func (a API) serveStream(w http.ResponseWriter, r *http.Request, deliver bool) {
+	w.Header().Set("Content-Type", "application/json")
+	request, err := streamRequestFromQuery(r)
+	if err != nil {
+		writeProblem(w, http.StatusBadRequest, "stream_request", err)
+		return
+	}
+	if err := a.Service.ValidateStream(request); err != nil {
+		writeProblem(w, http.StatusUnprocessableEntity, "stream_start", err)
+		return
+	}
+	if limit := a.Service.StreamLimit(); limit > 0 && r.ContentLength > limit {
+		writeProblem(w, http.StatusRequestEntityTooLarge, "stream_too_large", fmt.Errorf("declared message %d exceeds stream limit %d", r.ContentLength, limit))
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeProblem(w, http.StatusInternalServerError, "stream_unsupported", errors.New("response writer cannot stream"))
+		return
+	}
+	// A stream can legitimately outlive the server's fixed read/write deadlines
+	// on a large message or a slow receiver. Clearing both leaves cancellation
+	// to the client connection, which still aborts the splitter.
+	controller := http.NewResponseController(w)
+	_ = controller.SetReadDeadline(time.Time{})
+	_ = controller.SetWriteDeadline(time.Time{})
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	encoder := json.NewEncoder(w)
+	emit := func(event StreamEvent) error {
+		if err := encoder.Encode(event); err != nil {
+			return err
+		}
+		flusher.Flush()
+		return r.Context().Err()
+	}
+	if deliver {
+		_, err = a.Service.StreamDeliver(r.Context(), request, r.Body, emit)
+	} else {
+		_, err = a.Service.StreamFragments(r.Context(), request, r.Body, emit)
+	}
+	if err != nil && r.Context().Err() == nil {
+		_ = encoder.Encode(StreamEvent{Type: StreamEventError, Error: err.Error()})
+		flusher.Flush()
+	}
+}
+
+func streamRequestFromQuery(r *http.Request) (StreamRequest, error) {
+	query := r.URL.Query()
+	request := StreamRequest{
+		Identity: pathspec.Identity{
+			Key: pathspec.Key{
+				RouteID: query.Get("route_id"),
+				Source:  query.Get("source"),
+				Target:  query.Get("target"),
+				Family:  pathspec.Family(query.Get("family")),
+			},
+			Generation: parseGeneration(query.Get("generation")),
+		},
+		MessageID: query.Get("message_id"),
+		Contract:  query.Get("contract"),
+	}
+	if err := request.Identity.Validate(); err != nil {
+		return StreamRequest{}, err
+	}
+	if raw := query.Get("buffer_size"); raw != "" {
+		size, err := strconv.Atoi(raw)
+		if err != nil || size < 4096 {
+			return StreamRequest{}, errors.New("buffer_size must be an integer of at least 4096")
+		}
+		request.BufferSize = size
+	}
+	return request, nil
+}
+
+func parseGeneration(raw string) uint64 {
+	value, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return value
 }
 
 type acceptRequest struct {

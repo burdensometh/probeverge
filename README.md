@@ -36,6 +36,8 @@ The server starts one default route unless `--auto-route=false` is supplied. Its
 | `POST /v1/routes/transition` | increment a logical route generation and invalidate unreferenced old evidence |
 | `POST /v1/probes` | measure the current route and publish a safe datagram |
 | `POST /v1/fragments` | split base64 bytes using current proof without delivering them |
+| `POST /v1/streams` | stream a raw request body as NDJSON: prepared summary, then one frame per record |
+| `POST /v1/streams/deliver` | stream the body into the production assembly path: prepared summary, frames, receipts, completion |
 | `POST /v1/deliveries` | split and feed the frames through the production assembly path |
 | `POST /v1/assemblies/accept` | accept one frame and return coverage or a precise rejection |
 | `GET /v1/assemblies/{id}` | inspect coverage and retrieve completed bytes as base64 |
@@ -67,6 +69,19 @@ Path identity includes family, route ID and logical source/target. A generation 
 
 Fragmentation subtracts the route family, transport and application header budgets from the published datagram. The receiver checks the same published budget, path digest and generation before accepting the payload. Coverage is an ordered set of non-overlapping half-open byte intervals. A message completes only when the union is exactly `[0,total)` and the assembled SHA-256 matches the declared message digest. Repeated identical frames are idempotent; a repeated offset with different bytes and any partial overlap are rejected without changing coverage.
 
+## Streaming large messages
+
+Large messages are no longer expanded into every frame by one HTTP response. `POST /v1/streams` and `POST /v1/streams/deliver` accept the raw message body and return ordered NDJSON:
+
+1. `prepared` carries the whole-message digest, total bytes, frame count and the exact published budget before any frame exists;
+2. one `frame` record per fragment, each carrying that digest and budget;
+3. for delivery, one `receipt` per accepted frame and a final `complete` record with the assembled digest and byte equality.
+
+The route identity, message ID and optional contract travel as query parameters (`route_id`, `source`, `target`, `family`, `generation`, `message_id`, `contract`, `buffer_size`). The sender keeps bounded memory by spooling the raw body into an owner-only temporary file while hashing, then re-reads it one frame at a time. Frames are emitted synchronously and flushed, so a slow receiver applies backpressure instead of an unbounded queue growing. Cancelling the request stops frame production and removes the spool before the handler returns. Streams are not subject to the per-request timeout; they stop on client disconnect.
+
+A retried fragment of a message that is already collecting keeps the message contract it started with: the receiver holds that contract, does not re-check it against a newer published datagram value, and never counts a repeated frame twice. A new message must instead carry the currently published value.
+
+
 ## Evidence persistence and old material
 
 The optional `--journal` flag writes one JSON object per state transition, opens it with owner-only permissions and synchronizes each append before publishing the new in-memory record. Snapshots use an atomic temporary-file rename.
@@ -93,10 +108,10 @@ The deliberately small capacity creates more than sixty-five thousand frames and
 - `internal/path`: route identity, generation registry, loopback UDP router and deterministic action plans.
 - `internal/probe`: expansion/narrowing strategy, loss budget, bound transitions and per-path single-flight service.
 - `internal/cache`: evidence invariants, durable journal, v1 migration, v2 snapshots and delivery leases.
-- `internal/fragment`: byte-range frame contract, binary encoding, budget calculation and splitter.
+- `internal/fragment`: byte-range frame contract, binary encoding, budget calculation, bounded-memory stream splitter and whole-message digest.
 - `internal/assembly`: interval index, bounded message state, duplicate/overlap behavior and cleanup.
 - `internal/verify`: HMAC receipt binding, key rotation, fragment policy and final digest checks.
-- `internal/control`: product service and HTTP API connecting those responsibilities.
+- `internal/control`: product service, streaming send/receive flow and HTTP API connecting those responsibilities.
 - `cmd/probeverge`: process lifecycle and user commands.
 
 The native tests cover route changes, receipt tampering, ambiguous loss, explicit too-big convergence, journal failure atomicity, old-sample migration, fragmentation budgets, out-of-order assembly, corrupt/overlapping fragments, evidence leases, the service flow and HTTP request validation.

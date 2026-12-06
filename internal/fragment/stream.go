@@ -15,8 +15,13 @@ type StreamOptions struct {
 	MessageID  string
 	Contract   string
 	MaxBytes   int64
+	MaxFrames  int
 	BufferSize int
 	TempDir    string
+	// OnPrepared runs after the source has been fully read and the whole-message
+	// digest is known, but before any frame is emitted. Returning an error
+	// aborts the stream without delivering a partial message.
+	OnPrepared func(StreamResult) error
 }
 
 type StreamResult struct {
@@ -119,8 +124,18 @@ func SplitReader(ctx context.Context, reader io.Reader, budget Budget, options S
 	if total > 0 {
 		count = int((total + int64(budget.PayloadCapacity) - 1) / int64(budget.PayloadCapacity))
 	}
+	if options.MaxFrames > 0 && count > options.MaxFrames {
+		spool.Close()
+		return StreamResult{}, fmt.Errorf("message would need %d frames, above stream limit %d", count, options.MaxFrames)
+	}
 	digest := hex.EncodeToString(hash.Sum(nil))
 	result := StreamResult{MessageID: options.MessageID, MessageDigest: digest, TotalBytes: total, FrameCount: count}
+	if options.OnPrepared != nil {
+		if err := options.OnPrepared(result); err != nil {
+			spool.Close()
+			return StreamResult{}, fmt.Errorf("stream preparation rejected: %w", err)
+		}
+	}
 	readerBuffer := bufio.NewReaderSize(spool, options.BufferSize)
 	for index, offset := 0, int64(0); index < count; index++ {
 		select {

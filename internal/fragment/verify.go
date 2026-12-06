@@ -11,6 +11,11 @@ import (
 type FragmentPolicy struct {
 	Identity          pathspec.Identity
 	PublishedDatagram int
+	// CurrentPublished is the datagram value the route publishes right now.
+	// It is zero when the caller does not distinguish new messages from a
+	// resumed message contract. New messages must carry the current value; an
+	// already accepted message keeps the budget it started with.
+	CurrentPublished  int
 	ProtocolOverhead  int
 	AllowedContracts  map[string]bool
 	AllowLegacyV1     bool
@@ -27,6 +32,18 @@ type FragmentVerdict struct {
 }
 
 func (p FragmentPolicy) Verify(frame Frame) FragmentVerdict {
+	return p.verify(frame, true)
+}
+
+// VerifyResumed checks a frame that belongs to a message already accepted
+// under this policy's budget. The message keeps the published value it
+// started with, so a later publication must not be imposed on it; the frame
+// still has to satisfy the path, contract, size and evidence checks.
+func (p FragmentPolicy) VerifyResumed(frame Frame) FragmentVerdict {
+	return p.verify(frame, false)
+}
+
+func (p FragmentPolicy) verify(frame Frame, requireCurrent bool) FragmentVerdict {
 	reject := func(code, detail string) FragmentVerdict {
 		return FragmentVerdict{Accepted: false, Code: code, Detail: detail, PayloadBytes: len(frame.Payload)}
 	}
@@ -56,6 +73,9 @@ func (p FragmentPolicy) Verify(frame Frame) FragmentVerdict {
 	}
 	if frame.Header.PublishedBudget != p.PublishedDatagram {
 		return reject("budget_mismatch", fmt.Sprintf("got %d want %d", frame.Header.PublishedBudget, p.PublishedDatagram))
+	}
+	if requireCurrent && p.CurrentPublished > 0 && frame.Header.PublishedBudget != p.CurrentPublished {
+		return reject("budget_mismatch", fmt.Sprintf("got %d want current %d", frame.Header.PublishedBudget, p.CurrentPublished))
 	}
 	if len(frame.Payload)+p.ProtocolOverhead > p.PublishedDatagram {
 		return reject("fragment_too_large", fmt.Sprintf("payload %d plus overhead %d exceeds %d", len(frame.Payload), p.ProtocolOverhead, p.PublishedDatagram))

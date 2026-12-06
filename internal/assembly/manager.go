@@ -69,8 +69,10 @@ type MessageView struct {
 	MessageID       string            `json:"message_id"`
 	State           State             `json:"state"`
 	Identity        pathspec.Identity `json:"identity"`
+	Contract        string            `json:"contract"`
 	Total           int               `json:"total"`
 	Covered         int               `json:"covered"`
+	CoveredRanges   []Interval        `json:"covered_ranges,omitempty"`
 	Missing         []Interval        `json:"missing,omitempty"`
 	FrameCount      int               `json:"frame_count"`
 	UniqueFrames    int               `json:"unique_frames"`
@@ -104,14 +106,18 @@ type messageState struct {
 type Manager struct {
 	mu            sync.Mutex
 	limits        Limits
-	policy        func(pathspec.Identity, int) (fragment.FragmentPolicy, error)
+	policy        func(pathspec.Identity, int, bool) (fragment.FragmentPolicy, error)
 	leaser        EvidenceLeaser
 	now           func() time.Time
 	messages      map[string]*messageState
 	bufferedBytes int
 }
 
-func NewManager(limits Limits, policy func(pathspec.Identity, int) (fragment.FragmentPolicy, error), leaser EvidenceLeaser, now func() time.Time) (*Manager, error) {
+// NewManager wires the assembly limits to a policy provider and evidence
+// leaser. The policy callback receives resumed=true when the frame belongs to
+// a message that is already collecting: such a frame keeps its original
+// contract and must not be re-checked against a newer publication.
+func NewManager(limits Limits, policy func(pathspec.Identity, int, bool) (fragment.FragmentPolicy, error), leaser EvidenceLeaser, now func() time.Time) (*Manager, error) {
 	if err := limits.Validate(); err != nil {
 		return nil, err
 	}
@@ -128,19 +134,41 @@ func (m *Manager) Accept(frame fragment.Frame, identity pathspec.Identity) (Rece
 	if err := frame.ValidateShape(); err != nil {
 		return Receipt{MessageID: frame.Header.MessageID, State: StateRejected, Code: "invalid_shape", Detail: err.Error()}, nil
 	}
-	policy, err := m.policy(identity, frame.Header.PublishedBudget)
-	if err != nil {
-		return Receipt{MessageID: frame.Header.MessageID, State: StateRejected, Code: "policy_unavailable", Detail: err.Error()}, nil
-	}
-	verdict := policy.Verify(frame)
-	if !verdict.Accepted {
-		return Receipt{MessageID: frame.Header.MessageID, State: StateRejected, Code: verdict.Code, Detail: verdict.Detail, AcceptedRange: Interval{Start: frame.Header.Offset, End: frame.Header.End}, TotalBytes: frame.Header.Total}, nil
-	}
 	now := m.now().UTC()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	state, exists := m.messages[frame.Header.MessageID]
-	if !exists {
+	// An accepted message keeps the published budget it started with. Only a
+	// new message must prove that its frames follow the value published now.
+	if exists {
+		if state.state == StateComplete {
+			return Receipt{MessageID: frame.Header.MessageID, State: StateComplete, Code: "already_complete", Duplicate: true, CoveredBytes: state.total, TotalBytes: state.total, CompletedAt: state.completedAt, MessageDigest: state.digest}, nil
+		}
+		if state.state != StateCollecting {
+			return Receipt{MessageID: frame.Header.MessageID, State: state.state, Code: "message_not_collecting"}, nil
+		}
+		if state.identity.Canonical() != identity.Canonical() || state.contract != frame.Header.Contract || state.total != frame.Header.Total || state.count != frame.Header.Count || state.digest != frame.Header.MessageDigest || state.publishedBudget != frame.Header.PublishedBudget {
+			return Receipt{MessageID: frame.Header.MessageID, State: StateRejected, Code: "contract_mismatch", Detail: "fragment disagrees with existing message contract", TotalBytes: state.total, CoveredBytes: state.intervals.Covered(), Missing: state.intervals.Missing(state.total)}, nil
+		}
+		policy, err := m.policy(identity, state.publishedBudget, true)
+		if err != nil {
+			return Receipt{MessageID: frame.Header.MessageID, State: StateRejected, Code: "policy_unavailable", Detail: err.Error()}, nil
+		}
+		// The message already started under this budget; a fresh publication
+		// applies only to new messages, never to its resumed fragments.
+		verdict := policy.VerifyResumed(frame)
+		if !verdict.Accepted {
+			return Receipt{MessageID: frame.Header.MessageID, State: StateRejected, Code: verdict.Code, Detail: verdict.Detail, AcceptedRange: Interval{Start: frame.Header.Offset, End: frame.Header.End}, TotalBytes: frame.Header.Total}, nil
+		}
+	} else {
+		policy, err := m.policy(identity, frame.Header.PublishedBudget, false)
+		if err != nil {
+			return Receipt{MessageID: frame.Header.MessageID, State: StateRejected, Code: "policy_unavailable", Detail: err.Error()}, nil
+		}
+		verdict := policy.Verify(frame)
+		if !verdict.Accepted {
+			return Receipt{MessageID: frame.Header.MessageID, State: StateRejected, Code: verdict.Code, Detail: verdict.Detail, AcceptedRange: Interval{Start: frame.Header.Offset, End: frame.Header.End}, TotalBytes: frame.Header.Total}, nil
+		}
 		if len(m.messages) >= m.limits.MaxMessages {
 			return Receipt{MessageID: frame.Header.MessageID, State: StateRejected, Code: "message_limit", Detail: "too many active messages"}, nil
 		}
@@ -157,15 +185,6 @@ func (m *Manager) Accept(frame fragment.Frame, identity pathspec.Identity) (Rece
 			state: StateCollecting, createdAt: now, updatedAt: now, leaseHeld: true,
 		}
 		m.messages[frame.Header.MessageID] = state
-	}
-	if state.state == StateComplete {
-		return Receipt{MessageID: frame.Header.MessageID, State: StateComplete, Code: "already_complete", Duplicate: true, CoveredBytes: state.total, TotalBytes: state.total, CompletedAt: state.completedAt, MessageDigest: state.digest}, nil
-	}
-	if state.state != StateCollecting {
-		return Receipt{MessageID: frame.Header.MessageID, State: state.state, Code: "message_not_collecting"}, nil
-	}
-	if state.identity.Canonical() != identity.Canonical() || state.contract != frame.Header.Contract || state.total != frame.Header.Total || state.count != frame.Header.Count || state.digest != frame.Header.MessageDigest || state.publishedBudget != frame.Header.PublishedBudget {
-		return Receipt{MessageID: frame.Header.MessageID, State: StateRejected, Code: "contract_mismatch", Detail: "fragment disagrees with existing message contract", TotalBytes: state.total, CoveredBytes: state.intervals.Covered(), Missing: state.intervals.Missing(state.total)}, nil
 	}
 	interval := Interval{Start: frame.Header.Offset, End: frame.Header.End}
 	if existing, ok := state.pieces[frame.Header.Offset]; ok {
@@ -243,6 +262,34 @@ func (m *Manager) Data(messageID string) ([]byte, bool) {
 	return append([]byte(nil), state.data...), true
 }
 
+// Contract describes the message contract that an assembler already accepted.
+// A retry of that message must keep this contract instead of adopting a newer
+// published datagram value.
+type Contract struct {
+	MessageID       string            `json:"message_id"`
+	Identity        pathspec.Identity `json:"identity"`
+	Contract        string            `json:"contract"`
+	Total           int               `json:"total"`
+	Count           int               `json:"count"`
+	Digest          string            `json:"message_digest"`
+	PublishedBudget int               `json:"published_budget"`
+	State           State             `json:"state"`
+}
+
+func (m *Manager) Contract(messageID string) (Contract, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	state, ok := m.messages[messageID]
+	if !ok || state.state == StateRejected || state.state == StateReleased {
+		return Contract{}, false
+	}
+	return Contract{
+		MessageID: messageID, Identity: state.identity, Contract: state.contract,
+		Total: state.total, Count: state.count, Digest: state.digest,
+		PublishedBudget: state.publishedBudget, State: state.state,
+	}, true
+}
+
 func (m *Manager) View(messageID string) (MessageView, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -266,8 +313,8 @@ func (m *Manager) List() []MessageView {
 
 func viewOf(id string, state *messageState) MessageView {
 	return MessageView{
-		MessageID: id, State: state.state, Identity: state.identity, Total: state.total,
-		Covered: state.intervals.Covered(), Missing: state.intervals.Missing(state.total),
+		MessageID: id, State: state.state, Identity: state.identity, Contract: state.contract, Total: state.total,
+		Covered: state.intervals.Covered(), CoveredRanges: state.intervals.Items(), Missing: state.intervals.Missing(state.total),
 		FrameCount: state.count, UniqueFrames: len(state.pieces), Duplicates: state.duplicates,
 		CreatedAt: state.createdAt, UpdatedAt: state.updatedAt, CompletedAt: state.completedAt,
 		MessageDigest: state.digest, PublishedBudget: state.publishedBudget, LeaseHeld: state.leaseHeld,

@@ -34,11 +34,28 @@ func NewBudget(def pathspec.Definition, record cache.Record) (Budget, error) {
 	if record.PublishedDatagram <= 0 || record.PublishedDatagram > record.ProvenSafe {
 		return Budget{}, errors.New("record has no valid published datagram")
 	}
-	capacity := record.PublishedDatagram - def.PacketOverhead()
-	if capacity <= 0 {
-		return Budget{}, fmt.Errorf("published datagram %d leaves no payload after overhead %d", record.PublishedDatagram, def.PacketOverhead())
+	return budgetForDefinition(def, record.PublishedDatagram, record.UpdatedAt)
+}
+
+// ResumeBudget reconstructs the budget of a message that was already accepted
+// under publishedDatagram. It deliberately does not consult a newer publication:
+// fragments of a resumed message keep the contract they started with.
+func ResumeBudget(def pathspec.Definition, publishedDatagram int, evidenceUpdatedAt time.Time) (Budget, error) {
+	if publishedDatagram <= 0 {
+		return Budget{}, errors.New("resumed budget requires a positive published datagram")
 	}
-	return Budget{Identity: def.Identity(), PublishedDatagram: record.PublishedDatagram, ProtocolOverhead: def.PacketOverhead(), PayloadCapacity: capacity, EvidenceUpdatedAt: record.UpdatedAt}, nil
+	return budgetForDefinition(def, publishedDatagram, evidenceUpdatedAt)
+}
+
+func budgetForDefinition(def pathspec.Definition, publishedDatagram int, evidenceUpdatedAt time.Time) (Budget, error) {
+	if err := def.Validate(); err != nil {
+		return Budget{}, err
+	}
+	capacity := publishedDatagram - def.PacketOverhead()
+	if capacity <= 0 {
+		return Budget{}, fmt.Errorf("published datagram %d leaves no payload after overhead %d", publishedDatagram, def.PacketOverhead())
+	}
+	return Budget{Identity: def.Identity(), PublishedDatagram: publishedDatagram, ProtocolOverhead: def.PacketOverhead(), PayloadCapacity: capacity, EvidenceUpdatedAt: evidenceUpdatedAt}, nil
 }
 
 func (b Budget) Validate() error {

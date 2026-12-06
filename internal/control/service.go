@@ -46,6 +46,7 @@ type Service struct {
 	engine     *probe.Engine
 	probes     *probe.Service
 	assembly   *assembly.Manager
+	limits     assembly.Limits
 	routers    map[string]*pathspec.LoopbackRouter
 	transports map[string]pathspec.UDPTransport
 }
@@ -95,7 +96,7 @@ func NewService(options Options) (*Service, error) {
 	service := &Service{
 		now: options.Now, registry: pathspec.NewRegistry(options.Now), store: store,
 		keys: keys, engine: engine, probes: probes, routers: make(map[string]*pathspec.LoopbackRouter),
-		transports: make(map[string]pathspec.UDPTransport),
+		transports: make(map[string]pathspec.UDPTransport), limits: options.Limits,
 	}
 	manager, err := assembly.NewManager(options.Limits, service.fragmentPolicy, store, options.Now)
 	if err != nil {
@@ -266,15 +267,7 @@ type FragmentRequest struct {
 }
 
 func (s *Service) Fragment(request FragmentRequest) (Delivery, error) {
-	view, ok := s.Route(request.Identity)
-	if !ok {
-		return Delivery{}, errors.New("route generation not active")
-	}
-	record, err := s.store.Current(request.Identity)
-	if err != nil {
-		return Delivery{}, err
-	}
-	budget, err := fragment.NewBudget(view.Definition, record)
+	budget, err := s.fragmentBudget(request.Identity, request.MessageID)
 	if err != nil {
 		return Delivery{}, err
 	}
@@ -288,6 +281,35 @@ func (s *Service) Fragment(request FragmentRequest) (Delivery, error) {
 		PayloadCapacity: budget.PayloadCapacity, Frames: frames,
 		OriginalDigest: fragment.Digest(request.Data),
 	}, nil
+}
+
+// fragmentBudget picks the contract for a new message, or the fixed contract
+// of a message that the assembler already accepted. Re-fragmenting a resumed
+// message never adopts a newly published datagram value.
+func (s *Service) fragmentBudget(identity pathspec.Identity, messageID string) (fragment.Budget, error) {
+	// Resolve the message contract before taking the route lock so the
+	// assembly manager never waits on the service lock while holding its own.
+	if messageID != "" {
+		if contract, ok := s.assembly.Contract(messageID); ok {
+			if contract.Identity.Canonical() != identity.Canonical() {
+				return fragment.Budget{}, errors.New("message belongs to another route generation")
+			}
+			view, ok := s.Route(identity)
+			if !ok {
+				return fragment.Budget{}, errors.New("route generation not active")
+			}
+			return fragment.ResumeBudget(view.Definition, contract.PublishedBudget, s.now().UTC())
+		}
+	}
+	view, ok := s.Route(identity)
+	if !ok {
+		return fragment.Budget{}, errors.New("route generation not active")
+	}
+	record, err := s.store.Current(identity)
+	if err != nil {
+		return fragment.Budget{}, err
+	}
+	return fragment.NewBudget(view.Definition, record)
 }
 
 func (s *Service) Deliver(request FragmentRequest, order []int) (Delivery, error) {
@@ -346,25 +368,31 @@ func (s *Service) Restore(snapshot cache.Snapshot) error {
 	return s.store.Replace(snapshot.Records)
 }
 
-func (s *Service) fragmentPolicy(identity pathspec.Identity, published int) (fragment.FragmentPolicy, error) {
-	record, err := s.store.Current(identity)
-	if err != nil {
-		return fragment.FragmentPolicy{}, err
-	}
-	if record.PublishedDatagram != published {
-		return fragment.FragmentPolicy{}, fmt.Errorf("fragment budget %d is not current published value %d", published, record.PublishedDatagram)
-	}
+func (s *Service) fragmentPolicy(identity pathspec.Identity, published int, resumed bool) (fragment.FragmentPolicy, error) {
 	view, ok := s.Route(identity)
 	if !ok {
 		return fragment.FragmentPolicy{}, errors.New("path generation is no longer active")
 	}
-	return fragment.FragmentPolicy{
+	policy := fragment.FragmentPolicy{
 		Identity: identity, PublishedDatagram: published,
 		ProtocolOverhead: view.Definition.PacketOverhead(),
 		AllowedContracts: map[string]bool{"byte-range-v2": true},
-		AllowLegacyV1:    false, EvidenceUpdatedAt: record.UpdatedAt,
-		MaxEvidenceAge: view.Definition.EvidenceTTL, Now: s.now,
-	}, nil
+		AllowLegacyV1:    false, Now: s.now,
+	}
+	if resumed {
+		// A resumed message holds its evidence lease; the contract it already
+		// started with stays authoritative even if a newer value was published
+		// or the original evidence expiry passed.
+		return policy, nil
+	}
+	record, err := s.store.Current(identity)
+	if err != nil {
+		return fragment.FragmentPolicy{}, err
+	}
+	policy.CurrentPublished = record.PublishedDatagram
+	policy.EvidenceUpdatedAt = record.UpdatedAt
+	policy.MaxEvidenceAge = view.Definition.EvidenceTTL
+	return policy, nil
 }
 
 func DecodeHexData(value string) ([]byte, error) {
