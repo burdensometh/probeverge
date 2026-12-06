@@ -75,10 +75,15 @@ func serve(args []string) error {
 	configPath := flags.String("config", "", "optional strict JSON service configuration")
 	listen := flags.String("listen", "127.0.0.1:8088", "HTTP loopback listen address")
 	journalPath := flags.String("journal", "", "optional evidence journal path")
+	keyStatePath := flags.String("key-state", "", "persist receipt key generations and grace deadlines to this file")
+	keyGrace := flags.Duration("key-grace", control.DefaultKeyGrace, "grace window for a rotated-out receipt key generation")
 	autoRoute := flags.Bool("auto-route", true, "register a demo loopback route at startup")
 	maxDatagram := flags.Int("route-max", 1437, "demo route maximum datagram")
 	if err := flags.Parse(args); err != nil {
 		return err
+	}
+	if *keyGrace < 0 {
+		return errors.New("key-grace must not be negative")
 	}
 	if *configPath != "" {
 		config, err := control.LoadConfigFile(*configPath)
@@ -101,7 +106,7 @@ func serve(args []string) error {
 		}
 		journal = fileJournal
 	}
-	service, err := control.NewService(control.Options{Journal: journal})
+	service, err := control.NewService(control.Options{Journal: journal, KeyStatePath: *keyStatePath, KeyGrace: *keyGrace})
 	if err != nil {
 		return err
 	}
@@ -170,6 +175,8 @@ func validateConfig(args []string) error {
 		"valid": true, "source": *path, "version": config.Version,
 		"http_listen": config.HTTP.Listen, "route_count": len(routes), "routes": routes,
 		"receipt_key_id": config.Receipt.KeyID, "receipt_key_supplied": config.Receipt.KeyHex != "",
+		"receipt_grace":      time.Duration(config.Receipt.Grace).String(),
+		"receipt_state_path": config.Receipt.StatePath,
 	})
 }
 

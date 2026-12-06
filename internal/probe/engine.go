@@ -69,10 +69,19 @@ type Attempt struct {
 	Outcome      cache.OutcomeKind `json:"outcome"`
 	ObservedMax  int               `json:"observed_max,omitempty"`
 	ReceiptSeq   uint64            `json:"receipt_sequence,omitempty"`
-	Elapsed      time.Duration     `json:"elapsed"`
-	Detail       string            `json:"detail,omitempty"`
-	BoundsBefore Bounds            `json:"bounds_before"`
-	BoundsAfter  Bounds            `json:"bounds_after"`
+	// ReceiptKeyID/ReceiptKeyGeneration name the key generation that signed
+	// the receipt; AcceptanceReason is the keyring's stable adjudication code.
+	ReceiptKeyID         string `json:"receipt_key_id,omitempty"`
+	ReceiptKeyGeneration uint64 `json:"receipt_key_generation,omitempty"`
+	AcceptanceReason     string `json:"acceptance_reason,omitempty"`
+	// Compact aliases for key provenance on each attempt.
+	KeyID         string        `json:"key_id,omitempty"`
+	KeyGeneration uint64        `json:"key_generation,omitempty"`
+	Reason        string        `json:"reason,omitempty"`
+	Elapsed       time.Duration `json:"elapsed"`
+	Detail        string        `json:"detail,omitempty"`
+	BoundsBefore  Bounds        `json:"bounds_before"`
+	BoundsAfter   Bounds        `json:"bounds_after"`
 }
 
 type ResultStatus string
@@ -185,6 +194,12 @@ func (e *Engine) Run(ctx context.Context, def pathspec.Definition, transport Tra
 		before := bounds
 		attemptCtx, cancel := context.WithTimeout(ctx, e.Config.AttemptTimeout)
 		wire := pathspec.ProbeDatagram{Version: 1, Path: identity.Key.Digest(), Generation: identity.Generation, Nonce: nonce, Attempt: attemptNo, DeclaredSize: next}
+		// Bind the probe to the key generation active when it is issued. The
+		// router answers with that generation's key; if a rotation happens while
+		// the attempt is in flight, the old receipt remains verifiable through
+		// the old generation's grace window.
+		wire.KeyID = e.Keys.ActiveID()
+		wire.KeyGeneration = e.Keys.ActiveGeneration()
 		result, exchangeErr := transport.Exchange(attemptCtx, wire)
 		cancel()
 		attempt := Attempt{Number: attemptNo, Nonce: nonce, DatagramSize: next, Phase: phase, Elapsed: result.Elapsed, BoundsBefore: before}
@@ -206,11 +221,23 @@ func (e *Engine) Run(ctx context.Context, def pathspec.Definition, transport Tra
 			return Proof{}, errors.New("transport returned neither error nor receipt")
 		} else {
 			receipt := *result.Receipt
-			verifyErr := e.Keys.Verify(receipt, verify.VerifyOptions{
+			verdict, verifyErr := e.Keys.VerifyDetailed(receipt, verify.VerifyOptions{
 				Now: e.Now().UTC(), MaxAge: e.Config.ReceiptMaxAge,
 				ExpectedPath: identity.Key.Digest(), ExpectedGen: identity.Generation,
 				ExpectedNonce: nonce, ExpectedSize: next, MinimumSequence: record.LastReceiptSeq + 1,
 			})
+			attempt.ReceiptKeyID = verdict.KeyID
+			attempt.ReceiptKeyGeneration = verdict.KeyGeneration
+			attempt.AcceptanceReason = verdict.Code
+			attempt.KeyID = verdict.KeyID
+			attempt.KeyGeneration = verdict.KeyGeneration
+			attempt.Reason = verdict.Code
+			evidence.ReceiptKeyID = verdict.KeyID
+			evidence.ReceiptKeyGeneration = verdict.KeyGeneration
+			evidence.AcceptanceReason = verdict.Code
+			evidence.KeyID = verdict.KeyID
+			evidence.KeyGeneration = verdict.KeyGeneration
+			evidence.Reason = verdict.Code
 			if verifyErr != nil {
 				attempt.Outcome = cache.OutcomeUntrusted
 				attempt.Detail = verifyErr.Error()

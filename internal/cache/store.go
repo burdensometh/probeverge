@@ -26,8 +26,19 @@ type Evidence struct {
 	Kind         OutcomeKind `json:"kind"`
 	ObservedMax  int         `json:"observed_max,omitempty"`
 	ReceiptSeq   uint64      `json:"receipt_sequence,omitempty"`
-	At           time.Time   `json:"at"`
-	Detail       string      `json:"detail,omitempty"`
+	// ReceiptKeyID and ReceiptKeyGeneration identify the key generation that
+	// signed the receipt adjudicated for this attempt. AcceptanceReason is the
+	// stable verify reason code (accepted_active_key, accepted_grace_key or a
+	// rejection code), making the audit trail explicit about key provenance.
+	ReceiptKeyID         string `json:"receipt_key_id,omitempty"`
+	ReceiptKeyGeneration uint64 `json:"receipt_key_generation,omitempty"`
+	AcceptanceReason     string `json:"acceptance_reason,omitempty"`
+	// Compact aliases for the same provenance, used by flat audit consumers.
+	KeyID         string    `json:"key_id,omitempty"`
+	KeyGeneration uint64    `json:"key_generation,omitempty"`
+	Reason        string    `json:"reason,omitempty"`
+	At            time.Time `json:"at"`
+	Detail        string    `json:"detail,omitempty"`
 }
 
 func (e Evidence) Validate() error {

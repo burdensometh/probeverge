@@ -9,6 +9,7 @@ import (
 	"probeverge/internal/assembly"
 	"probeverge/internal/cache"
 	pathspec "probeverge/internal/path"
+	"probeverge/internal/verify"
 )
 
 type AuditSeverity string
@@ -35,6 +36,13 @@ type AuditReport struct {
 	Findings        []Finding              `json:"findings,omitempty"`
 	PathSummaries   []PathAuditSummary     `json:"path_summaries"`
 	MessageStates   map[assembly.State]int `json:"message_states"`
+	// Keyring reports every receipt key generation with its grace deadline and
+	// the recent per-receipt verdicts (key generation + acceptance reason).
+	Keyring verify.KeyringView `json:"keyring"`
+	// ReceiptChecks and KeyRotations surface the same audit data at the top
+	// level for consumers that expect flat audit sections.
+	ReceiptChecks []verify.ReceiptCheck   `json:"receipt_checks,omitempty"`
+	KeyRotations  []verify.RotationRecord `json:"key_rotations,omitempty"`
 }
 
 type PathAuditSummary struct {
@@ -47,6 +55,11 @@ type PathAuditSummary struct {
 	DeliveryReferences int               `json:"delivery_references,omitempty"`
 	Expired            bool              `json:"expired"`
 	InvalidReason      string            `json:"invalid_reason,omitempty"`
+	// LatestReceipt* identifies the key generation and acceptance reason of
+	// the most recent trusted (or rejected) receipt recorded for this path.
+	LatestReceiptKeyID         string `json:"latest_receipt_key_id,omitempty"`
+	LatestReceiptKeyGeneration uint64 `json:"latest_receipt_key_generation,omitempty"`
+	LatestAcceptanceReason     string `json:"latest_acceptance_reason,omitempty"`
 }
 
 func (s *Service) Audit() AuditReport {
@@ -54,7 +67,8 @@ func (s *Service) Audit() AuditReport {
 	routes := s.Routes()
 	records := s.store.List()
 	messages := s.assembly.List()
-	report := AuditReport{At: now, Healthy: true, Routes: len(routes), EvidenceRecords: len(records), Messages: len(messages), MessageStates: make(map[assembly.State]int)}
+	keyringView := s.keys.View(now, false, 100)
+	report := AuditReport{At: now, Healthy: true, Routes: len(routes), EvidenceRecords: len(records), Messages: len(messages), MessageStates: make(map[assembly.State]int), Keyring: keyringView, ReceiptChecks: keyringView.RecentChecks, KeyRotations: keyringView.Rotations}
 	active := make(map[string]RouteView, len(routes))
 	for _, route := range routes {
 		active[route.Definition.Identity().Canonical()] = route
@@ -63,6 +77,17 @@ func (s *Service) Audit() AuditReport {
 		summary := PathAuditSummary{Identity: record.Identity, ProvenSafe: record.ProvenSafe, ProvenTooBig: record.ProvenTooBig, PublishedDatagram: record.PublishedDatagram, EvidenceEvents: len(record.Evidence), InvalidReason: record.InvalidReason, Active: record.Active(now), Expired: !record.ExpiresAt.IsZero() && !now.Before(record.ExpiresAt)}
 		for _, count := range record.DeliveryRefs {
 			summary.DeliveryReferences += int(count)
+		}
+		// Evidence is append-ordered; the last event carrying receipt key
+		// provenance is the newest adjudication for this path.
+		for i := len(record.Evidence) - 1; i >= 0; i-- {
+			event := record.Evidence[i]
+			if event.ReceiptKeyID != "" || event.AcceptanceReason != "" {
+				summary.LatestReceiptKeyID = event.ReceiptKeyID
+				summary.LatestReceiptKeyGeneration = event.ReceiptKeyGeneration
+				summary.LatestAcceptanceReason = event.AcceptanceReason
+				break
+			}
 		}
 		if err := record.Validate(); err != nil {
 			report.add(SeverityError, "invalid_evidence_record", record.Identity.Canonical(), err.Error())

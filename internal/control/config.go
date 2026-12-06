@@ -54,8 +54,10 @@ type HTTPConfig struct {
 }
 
 type ReceiptConfig struct {
-	KeyID  string `json:"key_id"`
-	KeyHex string `json:"key_hex,omitempty"`
+	KeyID     string   `json:"key_id"`
+	KeyHex    string   `json:"key_hex,omitempty"`
+	Grace     Duration `json:"grace,omitempty"`
+	StatePath string   `json:"state_path,omitempty"`
 }
 
 type ProbeFileConfig struct {
@@ -103,7 +105,7 @@ func DefaultFileConfig() FileConfig {
 	return FileConfig{
 		Version:  1,
 		HTTP:     HTTPConfig{Listen: "127.0.0.1:8088", RequestTimeout: Duration(10 * time.Second), MaxBodyBytes: 16 << 20},
-		Receipt:  ReceiptConfig{KeyID: "local-v1"},
+		Receipt:  ReceiptConfig{KeyID: "local-v1", Grace: Duration(DefaultKeyGrace)},
 		Probe:    ProbeFileConfig{ConservativeDatagram: probeConfig.ConservativeDatagram, CeilingDatagram: probeConfig.CeilingDatagram, LossRetries: probeConfig.LossRetries, MaximumAttempts: probeConfig.MaximumAttempts, EvidenceTTL: Duration(probeConfig.EvidenceTTL), ReceiptMaxAge: Duration(probeConfig.ReceiptMaxAge), AttemptTimeout: Duration(probeConfig.AttemptTimeout), GrowthNumerator: probeConfig.Strategy.GrowthNumerator, GrowthDenominator: probeConfig.Strategy.GrowthDenominator, MinimumStep: probeConfig.Strategy.MinimumStep},
 		Assembly: AssemblyFileConfig{MaxMessages: limits.MaxMessages, MaxBufferedBytes: limits.MaxBufferedBytes, MaxMessageBytes: limits.MaxMessageBytes, MaxFramesPerMsg: limits.MaxFramesPerMsg, IdleTimeout: Duration(limits.IdleTimeout), CompletedKeepTime: Duration(limits.CompletedKeepTime)},
 	}
@@ -147,6 +149,9 @@ func (c FileConfig) Validate() error {
 	}
 	if c.Receipt.KeyID == "" {
 		return errors.New("receipt key id is required")
+	}
+	if time.Duration(c.Receipt.Grace) < 0 {
+		return errors.New("receipt grace must not be negative")
 	}
 	if c.Receipt.KeyHex != "" {
 		key, err := hex.DecodeString(c.Receipt.KeyHex)
@@ -209,7 +214,7 @@ func (c FileConfig) Start(now func() time.Time) (*Service, []RouteView, error) {
 	if c.Receipt.KeyHex != "" {
 		key, _ = hex.DecodeString(c.Receipt.KeyHex)
 	}
-	service, err := NewService(Options{Now: now, Journal: journal, ReceiptKeyID: c.Receipt.KeyID, ReceiptKey: key, ProbeConfig: c.ProbeConfig(), Limits: c.AssemblyLimits()})
+	service, err := NewService(Options{Now: now, Journal: journal, ReceiptKeyID: c.Receipt.KeyID, ReceiptKey: key, KeyStatePath: c.Receipt.StatePath, KeyGrace: time.Duration(c.Receipt.Grace), ProbeConfig: c.ProbeConfig(), Limits: c.AssemblyLimits()})
 	if err != nil {
 		return nil, nil, err
 	}

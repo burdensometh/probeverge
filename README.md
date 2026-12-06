@@ -42,6 +42,11 @@ The server starts one default route unless `--auto-route=false` is supplied. Its
 | `POST /v1/assemblies/{id}/ack` | release the completed message’s evidence lease |
 | `POST /v1/cleanup` | release idle incomplete or acknowledged completed state |
 | `GET /v1/snapshot` | export current evidence in version 2 format |
+| `GET /v1/audit` | evidence/message health plus receipt key generations, grace deadlines and per-receipt verdicts |
+| `GET /v1/keys` | receipt key generations, statuses, grace deadlines, rotation history and recent adjudication records |
+| `POST /v1/keys/rotate` | online rotation: activate a new key generation and open the old generation's grace window |
+
+`POST /v1/keys/rotate` accepts `{"key_id":"local-v2","key_hex":"<hex >=16 bytes>","grace":"10m","reason":"..."}`; omit `key_hex` to mint a 32-byte key (returned as `new_key_hex`), and omit `grace` to use the service default (`5m`, or `receipt.grace` from the config). The same surface is available at `/v1/receipt-keys` and `/v1/keyring`.
 
 For example, after starting the default service:
 
@@ -80,6 +85,18 @@ go run ./cmd/probeverge replay --in fixtures/evidence-v1.json --out var/evidence
 
 V1 named the total datagram `safe_size` and stored single-result strings. The v2 reader preserves the original timestamps and attempts, maps `ok`, `large` and `lost` to typed outcomes, and exposes a current record with a generation-bound published value. V2 never writes the old shape.
 
+## Receipt key rotation and grace windows
+
+Receipts are HMAC-SHA256 signed by a named key **generation** (`claims.key_id` plus `claims.key_generation`, both covered by the signature). Rotation is online and follows these rules:
+
+1. A rotation activates a new generation; every probe datagram is stamped with the generation active when it is issued, and the simulated router answers that attempt with the same generation's key. New attempts after the rotation are therefore signed only by the new key.
+2. The previous active generation is retained with an immutable grace deadline (`rotation_at + grace`). Receipts from probes already in flight when the rotation happened keep verifying under the reason code `accepted_grace_key`; receipts signed by the current generation adjudicate as `accepted_active_key`.
+3. Once the verification clock passes a superseded generation's grace deadline, its receipts are rejected with `rejected_grace_expired` (the legacy `Retire(id, after)` issue-time cutoff remains available with `rejected_key_retired`).
+4. Each rotation fixes only its own predecessor's deadline. Rotating again while an earlier generation is still in grace never recomputes, extends or shortens that earlier deadline: the first generation keeps its original window until its own cutoff.
+5. Key generations, material and grace deadlines are durable. With `receipt.state_path` in the JSON config or `serve --key-state <path>`, the keyring state is written atomically with `0600` permissions; restart reloads the active generation, monotonic generation numbers and every deadline, so in-flight windows survive the restart. Without a state path the keyring is in-memory.
+
+Every adjudication is recorded in the keyring audit trail and reflected in `GET /v1/audit`: the report's `keyring` section lists each generation with `status` (`active`/`grace`/`expired`/`retired`) and `grace_until`, the rotation history, and recent checks carrying `key_id`, `key_generation`, `accepted` and `reason_code`; each probe attempt and each durable evidence event also records `receipt_key_id`, `receipt_key_generation` and `acceptance_reason` (with compact `key_id`/`key_generation`/`reason` aliases), and each path summary carries its latest receipt provenance.
+
 ## Repeatable workload
 
 ```text
@@ -99,4 +116,4 @@ The deliberately small capacity creates more than sixty-five thousand frames and
 - `internal/control`: product service and HTTP API connecting those responsibilities.
 - `cmd/probeverge`: process lifecycle and user commands.
 
-The native tests cover route changes, receipt tampering, ambiguous loss, explicit too-big convergence, journal failure atomicity, old-sample migration, fragmentation budgets, out-of-order assembly, corrupt/overlapping fragments, evidence leases, the service flow and HTTP request validation.
+The native tests cover route changes, receipt tampering, ambiguous loss, explicit too-big convergence, journal failure atomicity, old-sample migration, fragmentation budgets, out-of-order assembly, corrupt/overlapping fragments, evidence leases, the service flow and HTTP request validation. The rotation tests cover grace acceptance of pre-rotation receipts, post-deadline rejection, repeated-rotation deadline immutability, state-file restart recovery with preserved deadlines, rollback on persistence failure, the HTTP rotation/audit/restart flow and a real loopback probe delayed across a rotation.

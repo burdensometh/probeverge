@@ -3,6 +3,7 @@ package control
 import (
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -47,6 +48,13 @@ func (a API) Handler() (http.Handler, error) {
 	mux.HandleFunc("POST /v1/cleanup", a.cleanup)
 	mux.HandleFunc("GET /v1/snapshot", a.snapshot)
 	mux.HandleFunc("GET /v1/audit", a.audit)
+	mux.HandleFunc("GET /v1/keys", a.keys)
+	mux.HandleFunc("POST /v1/keys/rotate", a.rotateKeys)
+	// Aliases for the same keyring surface under alternate resource names.
+	mux.HandleFunc("GET /v1/receipt-keys", a.keys)
+	mux.HandleFunc("POST /v1/receipt-keys/rotate", a.rotateKeys)
+	mux.HandleFunc("GET /v1/keyring", a.keys)
+	mux.HandleFunc("POST /v1/keyring/rotate", a.rotateKeys)
 	return a.withMiddleware(mux), nil
 }
 
@@ -242,6 +250,43 @@ func (a API) audit(w http.ResponseWriter, _ *http.Request) {
 		status = http.StatusConflict
 	}
 	writeJSON(w, status, report)
+}
+
+type rotateKeysRequest struct {
+	KeyID  string   `json:"key_id"`
+	KeyHex string   `json:"key_hex,omitempty"`
+	Grace  Duration `json:"grace,omitempty"`
+	Reason string   `json:"reason,omitempty"`
+}
+
+func (a API) keys(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, a.Service.KeyringView())
+}
+
+func (a API) rotateKeys(w http.ResponseWriter, r *http.Request) {
+	var request rotateKeysRequest
+	if !a.decode(w, r, &request) {
+		return
+	}
+	var key []byte
+	if strings.TrimSpace(request.KeyHex) != "" {
+		decoded, err := hex.DecodeString(strings.TrimSpace(request.KeyHex))
+		if err != nil || len(decoded) < 16 {
+			writeProblem(w, http.StatusBadRequest, "rotate_keys", errors.New("key_hex must encode at least 16 bytes"))
+			return
+		}
+		key = decoded
+	}
+	grace := time.Duration(request.Grace)
+	result, err := a.Service.RotateReceiptKey(strings.TrimSpace(request.KeyID), key, grace, request.Reason)
+	if err != nil {
+		writeProblem(w, http.StatusBadRequest, "rotate_keys", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"rotation": result,
+		"keyring":  a.Service.KeyringView(),
+	})
 }
 
 func (a API) decode(w http.ResponseWriter, r *http.Request, target any) bool {

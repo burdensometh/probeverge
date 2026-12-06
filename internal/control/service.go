@@ -43,6 +43,8 @@ type Service struct {
 	registry   *pathspec.Registry
 	store      *cache.Store
 	keys       *verify.Keyring
+	keyGrace   time.Duration
+	keyState   string
 	engine     *probe.Engine
 	probes     *probe.Service
 	assembly   *assembly.Manager
@@ -50,13 +52,24 @@ type Service struct {
 	transports map[string]pathspec.UDPTransport
 }
 
+// DefaultKeyGrace is the grace window applied to a rotated-out key generation
+// when a rotation request does not specify one. It comfortably exceeds the
+// longest probe attempt timeout while staying bounded for operators.
+const DefaultKeyGrace = 5 * time.Minute
+
 type Options struct {
 	Now          func() time.Time
 	Journal      cache.Journal
 	ReceiptKeyID string
 	ReceiptKey   []byte
-	ProbeConfig  probe.Config
-	Limits       assembly.Limits
+	// KeyStatePath persists key generations and grace deadlines across
+	// restarts. Empty keeps the keyring in memory only.
+	KeyStatePath string
+	// KeyGrace is the default grace window for rotated-out generations. Zero
+	// defaults to DefaultKeyGrace.
+	KeyGrace    time.Duration
+	ProbeConfig probe.Config
+	Limits      assembly.Limits
 }
 
 func NewService(options Options) (*Service, error) {
@@ -70,7 +83,10 @@ func NewService(options Options) (*Service, error) {
 		sum := sha256.Sum256([]byte("probeverge-local-loopback-key"))
 		options.ReceiptKey = sum[:]
 	}
-	keys, err := verify.NewKeyring(options.ReceiptKeyID, options.ReceiptKey)
+	if options.KeyGrace <= 0 {
+		options.KeyGrace = DefaultKeyGrace
+	}
+	keys, err := verify.OpenKeyring(options.KeyStatePath, options.ReceiptKeyID, options.ReceiptKey, options.Now)
 	if err != nil {
 		return nil, err
 	}
@@ -94,7 +110,8 @@ func NewService(options Options) (*Service, error) {
 	}
 	service := &Service{
 		now: options.Now, registry: pathspec.NewRegistry(options.Now), store: store,
-		keys: keys, engine: engine, probes: probes, routers: make(map[string]*pathspec.LoopbackRouter),
+		keys: keys, keyGrace: options.KeyGrace, keyState: options.KeyStatePath,
+		engine: engine, probes: probes, routers: make(map[string]*pathspec.LoopbackRouter),
 		transports: make(map[string]pathspec.UDPTransport),
 	}
 	manager, err := assembly.NewManager(options.Limits, service.fragmentPolicy, store, options.Now)
@@ -338,6 +355,39 @@ func (s *Service) Acknowledge(id string) error { return s.assembly.Acknowledge(i
 func (s *Service) Cleanup() (assembly.CleanupResult, error) { return s.assembly.Cleanup() }
 
 func (s *Service) Snapshot() cache.Snapshot { return s.store.Snapshot() }
+
+// KeyringView returns the current key generations, grace deadlines and recent
+// receipt adjudication records for status/audit consumers. Key material is
+// never included.
+func (s *Service) KeyringView() verify.KeyringView {
+	return s.keys.View(s.now().UTC(), false, 100)
+}
+
+// RotateReceiptKey performs an online receipt-key rotation. An empty grace
+// uses the service default; the previous active generation keeps its own
+// immutable grace deadline and later rotations never shorten it.
+func (s *Service) RotateReceiptKey(keyID string, key []byte, grace time.Duration, reason string) (verify.RotationResult, error) {
+	if grace <= 0 {
+		grace = s.keyGrace
+	}
+	return s.keys.RotateWith(verify.RotationParams{
+		NewKeyID: keyID, NewKey: key, Grace: grace, At: s.now().UTC(), Reason: reason,
+	})
+}
+
+// RotateKeysRequest is the service-level rotation request shape for callers
+// that prefer a single options value.
+type RotateKeysRequest struct {
+	KeyID  string
+	Key    []byte
+	Grace  time.Duration
+	Reason string
+}
+
+// RotateKeys is the options-struct form of RotateReceiptKey.
+func (s *Service) RotateKeys(request RotateKeysRequest) (verify.RotationResult, error) {
+	return s.RotateReceiptKey(request.KeyID, request.Key, request.Grace, request.Reason)
+}
 
 func (s *Service) Restore(snapshot cache.Snapshot) error {
 	if err := snapshot.Validate(); err != nil {

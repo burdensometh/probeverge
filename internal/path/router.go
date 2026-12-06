@@ -85,13 +85,15 @@ func (p ActionPlan) Actions() []PlannedAction {
 }
 
 type ProbeDatagram struct {
-	Version      int    `json:"version"`
-	Path         string `json:"path"`
-	Generation   uint64 `json:"generation"`
-	Nonce        string `json:"nonce"`
-	Attempt      uint64 `json:"attempt"`
-	DeclaredSize int    `json:"declared_size"`
-	Padding      string `json:"padding,omitempty"`
+	Version       int    `json:"version"`
+	Path          string `json:"path"`
+	Generation    uint64 `json:"generation"`
+	Nonce         string `json:"nonce"`
+	Attempt       uint64 `json:"attempt"`
+	DeclaredSize  int    `json:"declared_size"`
+	KeyID         string `json:"key_id,omitempty"`
+	KeyGeneration uint64 `json:"key_generation,omitempty"`
+	Padding       string `json:"padding,omitempty"`
 }
 
 func (d ProbeDatagram) Validate() error {
@@ -111,6 +113,7 @@ type RouterObservation struct {
 	Attempt      uint64       `json:"attempt"`
 	DeclaredSize int          `json:"declared_size"`
 	Action       RouterAction `json:"action"`
+	KeyID        string       `json:"key_id,omitempty"`
 	At           time.Time    `json:"at"`
 	Remote       string       `json:"remote"`
 }
@@ -229,7 +232,7 @@ func (r *LoopbackRouter) handle(packet []byte, remote *net.UDPAddr) {
 		}
 	}
 	r.mu.Lock()
-	r.observations = append(r.observations, RouterObservation{Attempt: datagram.Attempt, DeclaredSize: datagram.DeclaredSize, Action: action, At: r.now().UTC(), Remote: remote.String()})
+	r.observations = append(r.observations, RouterObservation{Attempt: datagram.Attempt, DeclaredSize: datagram.DeclaredSize, Action: action, KeyID: datagram.KeyID, At: r.now().UTC(), Remote: remote.String()})
 	r.mu.Unlock()
 	if action == ActionDrop || datagram.Validate() != nil {
 		return
@@ -249,7 +252,21 @@ func (r *LoopbackRouter) handle(packet []byte, remote *net.UDPAddr) {
 		ObservedMax: observedMax, Kind: kind, IssuedUnixNS: r.now().UTC().UnixNano(),
 		Sequence: r.sequence.Add(1),
 	}
-	receipt, err := r.keyring.Sign(claims)
+	// A probe carries the key generation that was active when it was issued.
+	// Answer that attempt with the same generation so a probe in flight across
+	// an online rotation can still complete with the old key (its receipt is
+	// accepted through the old generation's grace window). Probes without a
+	// key binding (legacy writers) use the current active key.
+	var receipt verify.SignedReceipt
+	var err error
+	if strings.TrimSpace(datagram.KeyID) != "" {
+		receipt, err = r.keyring.SignWithKey(datagram.KeyID, claims)
+		if err != nil {
+			receipt, err = r.keyring.Sign(claims)
+		}
+	} else {
+		receipt, err = r.keyring.Sign(claims)
+	}
 	if err != nil {
 		return
 	}
