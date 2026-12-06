@@ -26,6 +26,7 @@ type Evidence struct {
 	Kind         OutcomeKind `json:"kind"`
 	ObservedMax  int         `json:"observed_max,omitempty"`
 	ReceiptSeq   uint64      `json:"receipt_sequence,omitempty"`
+	KeyID        string      `json:"key_id,omitempty"`
 	At           time.Time   `json:"at"`
 	Detail       string      `json:"detail,omitempty"`
 }
@@ -70,8 +71,21 @@ type Record struct {
 	InvalidReason     string            `json:"invalid_reason,omitempty"`
 	LastAttempt       uint64            `json:"last_attempt"`
 	LastReceiptSeq    uint64            `json:"last_receipt_sequence"`
-	Evidence          []Evidence        `json:"evidence"`
-	DeliveryRefs      map[string]uint64 `json:"delivery_refs,omitempty"`
+	// KeyGeneration identifies the receipt key generation that vouched for
+	// the record's latest trusted receipts. It is empty when the signing
+	// key generation is unknown, which is the case for evidence migrated
+	// from v1/v2 snapshots that never recorded it.
+	KeyGeneration string `json:"key_generation,omitempty"`
+	// LastCompactedEvent is the log compaction watermark: evidence events
+	// with attempts at or below it were compacted away and their effect is
+	// already folded into the stored bounds. Zero means no compaction.
+	LastCompactedEvent uint64 `json:"last_compacted_event,omitempty"`
+	// PendingAttemptBoundary is the settled-attempt watermark: attempts at
+	// or below it are settled, attempts above it are pending and must be
+	// recorded with strictly larger numbers. It never trails LastAttempt.
+	PendingAttemptBoundary uint64            `json:"pending_attempt_boundary,omitempty"`
+	Evidence               []Evidence        `json:"evidence"`
+	DeliveryRefs           map[string]uint64 `json:"delivery_refs,omitempty"`
 }
 
 func (r Record) Validate() error {
@@ -116,6 +130,60 @@ func (r Record) Validate() error {
 		return errors.New("record watermarks precede evidence")
 	}
 	return nil
+}
+
+// ValidateV3 enforces the additional invariants version 3 snapshots carry on
+// top of the core record rules: the compaction watermark must stay below the
+// surviving evidence and the attempt watermarks, and the pending attempt
+// boundary must cover every settled attempt.
+func (r Record) ValidateV3() error {
+	if err := r.Validate(); err != nil {
+		return err
+	}
+	if r.LastCompactedEvent > r.LastAttempt {
+		return fmt.Errorf("compaction watermark %d exceeds last attempt %d", r.LastCompactedEvent, r.LastAttempt)
+	}
+	if r.PendingAttemptBoundary < r.LastAttempt {
+		return fmt.Errorf("pending attempt boundary %d precedes last attempt %d", r.PendingAttemptBoundary, r.LastAttempt)
+	}
+	for i, event := range r.Evidence {
+		if event.Attempt <= r.LastCompactedEvent {
+			return fmt.Errorf("evidence[%d] attempt %d is at or below compaction watermark %d", i, event.Attempt, r.LastCompactedEvent)
+		}
+	}
+	return nil
+}
+
+// SettledAttempt is the attempt watermark below which every attempt is
+// settled: new attempts must exceed it. It is the pending attempt boundary,
+// which always covers the last recorded attempt.
+func (r Record) SettledAttempt() uint64 {
+	if r.PendingAttemptBoundary > r.LastAttempt {
+		return r.PendingAttemptBoundary
+	}
+	return r.LastAttempt
+}
+
+// applyOutcome folds one evidence event into the proven interval. It is the
+// single bound-transition rule shared by the live store, journal compaction
+// and snapshot recovery so a recovered interval always matches an
+// event-by-event replay.
+func applyOutcome(safe, tooBig int, event Evidence) (int, int) {
+	switch event.Kind {
+	case OutcomeAck:
+		if event.DatagramSize > safe {
+			safe = event.DatagramSize
+		}
+	case OutcomeTooBig:
+		bound := event.DatagramSize
+		if event.ObservedMax > 0 && event.ObservedMax+1 < bound {
+			bound = event.ObservedMax + 1
+		}
+		if tooBig == 0 || bound < tooBig {
+			tooBig = bound
+		}
+	}
+	return safe, tooBig
 }
 
 func (r Record) Active(now time.Time) bool {
@@ -197,33 +265,26 @@ func (s *Store) RecordOutcome(identity pathspec.Identity, evidence Evidence) (Re
 	if !record.InvalidatedAt.IsZero() {
 		return Record{}, fmt.Errorf("record invalidated: %s", record.InvalidReason)
 	}
-	if evidence.Attempt <= record.LastAttempt {
-		return Record{}, fmt.Errorf("attempt %d is not after watermark %d", evidence.Attempt, record.LastAttempt)
+	if evidence.Attempt <= record.SettledAttempt() {
+		return Record{}, fmt.Errorf("attempt %d is not after watermark %d", evidence.Attempt, record.SettledAttempt())
 	}
 	if evidence.ReceiptSeq > 0 && evidence.ReceiptSeq <= record.LastReceiptSeq {
 		return Record{}, fmt.Errorf("receipt sequence %d is not after watermark %d", evidence.ReceiptSeq, record.LastReceiptSeq)
 	}
 	next := record.Clone()
 	next.LastAttempt = evidence.Attempt
+	next.PendingAttemptBoundary = evidence.Attempt
 	if evidence.ReceiptSeq > 0 {
 		next.LastReceiptSeq = evidence.ReceiptSeq
 	}
+	if evidence.KeyID != "" && evidence.ReceiptSeq > 0 {
+		// Only a trusted, receipt-bearing outcome vouches for its key
+		// generation; drops and untrusted results must not move it.
+		next.KeyGeneration = evidence.KeyID
+	}
 	next.UpdatedAt = s.now().UTC()
 	next.Evidence = append(next.Evidence, evidence)
-	switch evidence.Kind {
-	case OutcomeAck:
-		if evidence.DatagramSize > next.ProvenSafe {
-			next.ProvenSafe = evidence.DatagramSize
-		}
-	case OutcomeTooBig:
-		bound := evidence.DatagramSize
-		if evidence.ObservedMax > 0 && evidence.ObservedMax+1 < bound {
-			bound = evidence.ObservedMax + 1
-		}
-		if next.ProvenTooBig == 0 || bound < next.ProvenTooBig {
-			next.ProvenTooBig = bound
-		}
-	}
+	next.ProvenSafe, next.ProvenTooBig = applyOutcome(next.ProvenSafe, next.ProvenTooBig, evidence)
 	if err := next.Validate(); err != nil {
 		return Record{}, fmt.Errorf("record outcome would violate invariant: %w", err)
 	}

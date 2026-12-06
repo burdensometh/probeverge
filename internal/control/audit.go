@@ -45,6 +45,8 @@ type PathAuditSummary struct {
 	PublishedDatagram  int               `json:"published_datagram,omitempty"`
 	EvidenceEvents     int               `json:"evidence_events,omitempty"`
 	DeliveryReferences int               `json:"delivery_references,omitempty"`
+	KeyGeneration      string            `json:"key_generation,omitempty"`
+	ReceiptTrust       string            `json:"receipt_trust"`
 	Expired            bool              `json:"expired"`
 	InvalidReason      string            `json:"invalid_reason,omitempty"`
 }
@@ -60,7 +62,7 @@ func (s *Service) Audit() AuditReport {
 		active[route.Definition.Identity().Canonical()] = route
 	}
 	for _, record := range records {
-		summary := PathAuditSummary{Identity: record.Identity, ProvenSafe: record.ProvenSafe, ProvenTooBig: record.ProvenTooBig, PublishedDatagram: record.PublishedDatagram, EvidenceEvents: len(record.Evidence), InvalidReason: record.InvalidReason, Active: record.Active(now), Expired: !record.ExpiresAt.IsZero() && !now.Before(record.ExpiresAt)}
+		summary := PathAuditSummary{Identity: record.Identity, ProvenSafe: record.ProvenSafe, ProvenTooBig: record.ProvenTooBig, PublishedDatagram: record.PublishedDatagram, EvidenceEvents: len(record.Evidence), InvalidReason: record.InvalidReason, Active: record.Active(now), Expired: !record.ExpiresAt.IsZero() && !now.Before(record.ExpiresAt), KeyGeneration: record.KeyGeneration, ReceiptTrust: string(record.ReceiptTrust(s.keys))}
 		for _, count := range record.DeliveryRefs {
 			summary.DeliveryReferences += int(count)
 		}

@@ -9,7 +9,7 @@ The important result is not “the last size that happened to receive a reply.�
 - `probeverge demo` starts a real UDP server on loopback, probes a non-round maximum datagram, optionally interleaves a deterministic loss, fragments a byte sample, feeds the fragments to the receiver in reverse order and compares the completed bytes with the source.
 - `probeverge serve` exposes the same product through an HTTP API bound to loopback. It can register multiple isolated route generations, measure them, produce fragments, accept fragments one at a time and retain evidence while a delivered message still references it.
 - `probeverge sample-v1` is the historical v1 writer. It creates a genuine legacy evidence file rather than a hand-authored approximation.
-- `probeverge replay` reads v1 or v2 evidence. V1 is migrated into the current interval and event model; unknown fields or inconsistent old records are rejected.
+- `probeverge replay` reads v1, v2 or v3 evidence. V1 and v2 are migrated into the current interval and event model; unknown fields or inconsistent old records are rejected. Migrations write version 3 only.
 - `probeverge bench` runs a repeatable large-message fragmentation workload and checks every result through an independent ordered byte join plus SHA-256.
 
 All networking entry points enforce loopback addresses. The simulated router understands `ack`, `drop`, `too_big`, delayed reply and corrupt reply actions keyed by attempt number. These actions exist to make product behavior repeatable; author-only defect probes and alternate expected results are not stored in this repository.
@@ -41,7 +41,7 @@ The server starts one default route unless `--auto-route=false` is supplied. Its
 | `GET /v1/assemblies/{id}` | inspect coverage and retrieve completed bytes as base64 |
 | `POST /v1/assemblies/{id}/ack` | release the completed message’s evidence lease |
 | `POST /v1/cleanup` | release idle incomplete or acknowledged completed state |
-| `GET /v1/snapshot` | export current evidence in version 2 format |
+| `GET /v1/snapshot` | export current evidence in version 3 format |
 
 For example, after starting the default service:
 
@@ -63,7 +63,8 @@ Path identity includes family, route ID and logical source/target. A generation 
 3. attempt numbers and trusted receipt sequences are strictly increasing;
 4. drop and untrusted outcomes do not advance either proof bound;
 5. journal persistence succeeds before a new record becomes visible;
-6. an active delivery lease prevents evidence invalidation.
+6. an active delivery lease prevents evidence invalidation;
+7. the compaction watermark stays below the surviving evidence, and the pending attempt boundary covers every settled attempt.
 
 Fragmentation subtracts the route family, transport and application header budgets from the published datagram. The receiver checks the same published budget, path digest and generation before accepting the payload. Coverage is an ordered set of non-overlapping half-open byte intervals. A message completes only when the union is exactly `[0,total)` and the assembled SHA-256 matches the declared message digest. Repeated identical frames are idempotent; a repeated offset with different bytes and any partial overlap are rejected without changing coverage.
 
@@ -71,14 +72,16 @@ Fragmentation subtracts the route family, transport and application header budge
 
 The optional `--journal` flag writes one JSON object per state transition, opens it with owner-only permissions and synchronizes each append before publishing the new in-memory record. Snapshots use an atomic temporary-file rename.
 
+Snapshots are version 3. Every record carries, next to the v2 proof fields, the receipt `key_generation` that vouched for its trusted receipts, the `last_compacted_event` log-compaction watermark and the `pending_attempt_boundary` below which all attempts are settled. Trusted evidence events also record the signing `key_id`. After a recovery these fields decide whether old receipts are still trustworthy under the current keyring (`receipt_trust` in the audit report) and which events the stored bounds already fold in. Journal compaction stamps the watermark of the last dropped event into the record. Recovery replays the surviving events over the compaction base — the seed bounds when nothing was compacted, the stored bounds otherwise — and accepts the record only when the replay lands exactly on the stored interval, so the recovered interval always matches an event-by-event replay of the pre-migration history.
+
 Generate and replay the representative old sample with the product’s real writer and reader:
 
 ```text
 go run ./cmd/probeverge sample-v1 --out fixtures/evidence-v1.json
-go run ./cmd/probeverge replay --in fixtures/evidence-v1.json --out var/evidence-v2.json
+go run ./cmd/probeverge replay --in fixtures/evidence-v1.json --out var/evidence-v3.json
 ```
 
-V1 named the total datagram `safe_size` and stored single-result strings. The v2 reader preserves the original timestamps and attempts, maps `ok`, `large` and `lost` to typed outcomes, and exposes a current record with a generation-bound published value. V2 never writes the old shape.
+V1 named the total datagram `safe_size` and stored single-result strings. The reader preserves the original timestamps and attempts, maps `ok`, `large` and `lost` to typed outcomes, and exposes a current record with a generation-bound published value. V2 lacked the key generation and the compaction watermark; the migration derives the watermark from the first surviving event, sets the pending boundary to the last settled attempt and leaves the key generation unknown. Migration reads v1, v2 and v3 but writes v3 only. It never modifies the source file — migrating a file onto itself is refused — and the atomic destination write plus preserved timestamps make an interrupted migration safe to retry: every retry of the same input converges to one unique result.
 
 ## Repeatable workload
 
@@ -92,7 +95,7 @@ The deliberately small capacity creates more than sixty-five thousand frames and
 
 - `internal/path`: route identity, generation registry, loopback UDP router and deterministic action plans.
 - `internal/probe`: expansion/narrowing strategy, loss budget, bound transitions and per-path single-flight service.
-- `internal/cache`: evidence invariants, durable journal, v1 migration, v2 snapshots and delivery leases.
+- `internal/cache`: evidence invariants, durable journal, v1/v2 migration, v3 snapshots and delivery leases.
 - `internal/fragment`: byte-range frame contract, binary encoding, budget calculation and splitter.
 - `internal/assembly`: interval index, bounded message state, duplicate/overlap behavior and cleanup.
 - `internal/verify`: HMAC receipt binding, key rotation, fragment policy and final digest checks.

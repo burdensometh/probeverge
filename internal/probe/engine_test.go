@@ -61,6 +61,52 @@ func TestLoopbackProbeSeparatesDropFromTooBig(t *testing.T) {
 	}
 }
 
+func TestEngineRecordsReceiptKeyGeneration(t *testing.T) {
+	keyring, err := verify.NewKeyring("gen-7", []byte("0123456789abcdef0123456789abcdef"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	def := integrationDefinition(1437)
+	router, err := pathspec.StartLoopbackRouter(pathspec.RouterConfig{Definition: def, Keyring: keyring})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer router.Close()
+	config := DefaultConfig()
+	config.CeilingDatagram = 2048
+	config.AttemptTimeout = 40 * time.Millisecond
+	store := cache.NewStore(time.Now, cache.NopJournal{})
+	engine := &Engine{Config: config, Store: store, Keys: keyring, Now: time.Now}
+	if _, err := engine.Run(context.Background(), def, pathspec.UDPTransport{Address: router.Address(), Timeout: config.AttemptTimeout}); err != nil {
+		t.Fatal(err)
+	}
+	record, ok := store.Get(def.Identity())
+	if !ok {
+		t.Fatal("evidence record missing")
+	}
+	if record.KeyGeneration != "gen-7" {
+		t.Fatalf("key generation=%q want gen-7", record.KeyGeneration)
+	}
+	if record.PendingAttemptBoundary != record.LastAttempt || record.SettledAttempt() != record.LastAttempt {
+		t.Fatalf("pending boundary %d does not cover last attempt %d", record.PendingAttemptBoundary, record.LastAttempt)
+	}
+	trusted := 0
+	for _, event := range record.Evidence {
+		if event.ReceiptSeq > 0 {
+			trusted++
+			if event.KeyID != "gen-7" {
+				t.Fatalf("trusted evidence attempt %d carries key id %q", event.Attempt, event.KeyID)
+			}
+		}
+	}
+	if trusted == 0 {
+		t.Fatal("probe recorded no trusted receipts")
+	}
+	if got := record.ReceiptTrust(keyring); got != cache.ReceiptTrustCurrent {
+		t.Fatalf("receipt trust=%s want current", got)
+	}
+}
+
 func TestLossBudgetFallsBackToProvenSafe(t *testing.T) {
 	keyring, _ := verify.NewKeyring("test", []byte("0123456789abcdef0123456789abcdef"))
 	def := integrationDefinition(2000)

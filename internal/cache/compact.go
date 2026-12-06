@@ -143,6 +143,9 @@ func CompactJournalFile(path string, policy CompactionPolicy, now time.Time) (Co
 		}
 		if policy.KeepEvidence > 0 && len(record.Evidence) > policy.KeepEvidence {
 			drop := len(record.Evidence) - policy.KeepEvidence
+			// Record the compaction watermark so recovery knows the dropped
+			// prefix is already folded into the stored bounds.
+			record.LastCompactedEvent = record.Evidence[drop-1].Attempt
 			record.Evidence = append([]Evidence(nil), record.Evidence[drop:]...)
 			result.EvidenceDropped += drop
 		}

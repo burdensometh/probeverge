@@ -339,9 +339,18 @@ func (s *Service) Cleanup() (assembly.CleanupResult, error) { return s.assembly.
 
 func (s *Service) Snapshot() cache.Snapshot { return s.store.Snapshot() }
 
+// Restore loads a v3 snapshot into the evidence store. Every record's
+// surviving evidence must replay onto its stored bounds — over the compaction
+// base when a watermark is present — so the recovered interval always matches
+// an event-by-event replay of the pre-migration history.
 func (s *Service) Restore(snapshot cache.Snapshot) error {
 	if err := snapshot.Validate(); err != nil {
 		return err
+	}
+	for i, record := range snapshot.Records {
+		if _, err := cache.RecoverInterval(record); err != nil {
+			return fmt.Errorf("record[%d] %s: %w", i, record.Identity.Canonical(), err)
+		}
 	}
 	return s.store.Replace(snapshot.Records)
 }

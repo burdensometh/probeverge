@@ -127,6 +127,17 @@ func (k *Keyring) ActiveID() string {
 	return k.active
 }
 
+// KeyStatus reports whether id is known to the keyring and whether it has
+// been retired. Recovery uses it to judge whether receipts signed under a
+// recorded key generation remain trustworthy.
+func (k *Keyring) KeyStatus(id string) (known bool, retired bool) {
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	_, known = k.keys[id]
+	_, retired = k.retired[id]
+	return known, retired
+}
+
 func (k *Keyring) IDs() []string {
 	k.mu.RLock()
 	defer k.mu.RUnlock()

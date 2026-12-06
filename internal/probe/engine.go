@@ -167,7 +167,7 @@ func (e *Engine) Run(ctx context.Context, def pathspec.Definition, transport Tra
 		bounds.TooBig = 0
 	}
 	proof := Proof{Identity: identity, StartedAt: e.Now().UTC()}
-	baseAttempt := record.LastAttempt
+	baseAttempt := record.SettledAttempt()
 	var fallbackReason string
 	for len(proof.Attempts) < e.Config.MaximumAttempts {
 		next, phase, err := e.Config.Strategy.Next(bounds)
@@ -219,6 +219,7 @@ func (e *Engine) Run(ctx context.Context, def pathspec.Definition, transport Tra
 				fallbackReason = "router returned an untrusted receipt"
 			} else {
 				evidence.ReceiptSeq = receipt.Claims.Sequence
+				evidence.KeyID = receipt.Claims.KeyID
 				attempt.ReceiptSeq = receipt.Claims.Sequence
 				switch receipt.Claims.Kind {
 				case verify.ReceiptAck:

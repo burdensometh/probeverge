@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"probeverge/internal/cache"
 	pathspec "probeverge/internal/path"
 	"probeverge/internal/probe"
 )
@@ -89,6 +90,49 @@ func TestHTTPRejectsUnknownFieldsAndServesFlow(t *testing.T) {
 	handler.ServeHTTP(deliveryResponse, deliveryRequest)
 	if deliveryResponse.Code != http.StatusOK {
 		t.Fatalf("delivery status=%d body=%s", deliveryResponse.Code, deliveryResponse.Body.String())
+	}
+}
+
+func TestSnapshotV3RestoreVerifiesRecoveredInterval(t *testing.T) {
+	service, view := testService(t)
+	defer service.Close()
+	if _, err := service.Measure(context.Background(), view.Definition.Key); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := service.Snapshot()
+	if snapshot.Version != 3 {
+		t.Fatalf("snapshot version=%d want 3", snapshot.Version)
+	}
+	if len(snapshot.Records) != 1 || snapshot.Records[0].KeyGeneration == "" {
+		t.Fatalf("snapshot records missing key generation %#v", snapshot.Records)
+	}
+	restored, err := NewService(Options{ProbeConfig: probe.DefaultConfig()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	if err := restored.Restore(snapshot); err != nil {
+		t.Fatal(err)
+	}
+	again := restored.Snapshot()
+	if len(again.Records) != 1 {
+		t.Fatalf("restored %d records", len(again.Records))
+	}
+	before, err := cache.RecoverInterval(snapshot.Records[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := cache.RecoverInterval(again.Records[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before != after {
+		t.Fatalf("recovered interval %#v differs from pre-restore replay %#v", after, before)
+	}
+	tampered := snapshot
+	tampered.Records[0].ProvenSafe += 100
+	if err := restored.Restore(tampered); err == nil {
+		t.Fatal("restore accepted a record whose bounds contradict its evidence")
 	}
 }
 

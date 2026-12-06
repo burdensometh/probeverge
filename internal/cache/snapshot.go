@@ -14,7 +14,18 @@ import (
 	pathspec "probeverge/internal/path"
 )
 
-const SnapshotVersion = 2
+// SnapshotVersion is the only version this writer produces. Version 3 records
+// the receipt key generation, the log compaction watermark and the pending
+// attempt boundary for every proof, so a recovered record can be checked
+// against an event-by-event replay and old receipts can be judged against the
+// current keyring.
+const SnapshotVersion = 3
+
+// Legacy snapshot versions accepted by ReadSnapshot. Writes never use them.
+const (
+	snapshotVersionV1 = 1
+	snapshotVersionV2 = 2
+)
 
 type Snapshot struct {
 	Version   int       `json:"version"`
@@ -31,7 +42,7 @@ func (s Snapshot) Validate() error {
 	}
 	seen := make(map[string]struct{}, len(s.Records))
 	for i, record := range s.Records {
-		if err := record.Validate(); err != nil {
+		if err := record.ValidateV3(); err != nil {
 			return fmt.Errorf("record[%d]: %w", i, err)
 		}
 		key := recordKey(record.Identity)
@@ -141,13 +152,21 @@ func ReadSnapshot(reader io.Reader) (Snapshot, error) {
 		dec := json.NewDecoder(bytes.NewReader(data))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&snapshot); err != nil {
-			return Snapshot{}, fmt.Errorf("decode v2 snapshot: %w", err)
+			return Snapshot{}, fmt.Errorf("decode v3 snapshot: %w", err)
 		}
 		if err := snapshot.Validate(); err != nil {
 			return Snapshot{}, err
 		}
 		return snapshot, nil
-	case 1:
+	case snapshotVersionV2:
+		var legacy Snapshot
+		dec := json.NewDecoder(bytes.NewReader(data))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&legacy); err != nil {
+			return Snapshot{}, fmt.Errorf("decode v2 snapshot: %w", err)
+		}
+		return migrateV2(legacy)
+	case snapshotVersionV1:
 		var legacy SnapshotV1
 		dec := json.NewDecoder(bytes.NewReader(data))
 		dec.DisallowUnknownFields()
@@ -158,6 +177,90 @@ func ReadSnapshot(reader io.Reader) (Snapshot, error) {
 	default:
 		return Snapshot{}, fmt.Errorf("unsupported snapshot version %d", envelope.Version)
 	}
+}
+
+// migrateV2 upgrades a version 2 snapshot in memory. V2 never recorded the
+// receipt key generation, the compaction watermark or the pending attempt
+// boundary, so the migration derives them deterministically from the stored
+// evidence: the pending boundary is the last settled attempt, the compaction
+// watermark is the gap between the first surviving event and attempt one, and
+// the key generation stays unknown. The source creation time is preserved so
+// repeated migrations of the same input produce one unique result.
+func migrateV2(legacy Snapshot) (Snapshot, error) {
+	if legacy.Version != snapshotVersionV2 {
+		return Snapshot{}, fmt.Errorf("unsupported snapshot version %d", legacy.Version)
+	}
+	if legacy.CreatedAt.IsZero() {
+		return Snapshot{}, errors.New("snapshot creation time is required")
+	}
+	seen := make(map[string]struct{}, len(legacy.Records))
+	records := make([]Record, 0, len(legacy.Records))
+	for i, record := range legacy.Records {
+		if err := record.Validate(); err != nil {
+			return Snapshot{}, fmt.Errorf("record[%d]: %w", i, err)
+		}
+		key := recordKey(record.Identity)
+		if _, ok := seen[key]; ok {
+			return Snapshot{}, fmt.Errorf("duplicate snapshot record %s", key)
+		}
+		seen[key] = struct{}{}
+		record.PendingAttemptBoundary = record.LastAttempt
+		if len(record.Evidence) == 0 {
+			// Every recorded event was compacted away (or none exists yet).
+			record.LastCompactedEvent = record.LastAttempt
+		} else {
+			// Events before the first surviving one are not in the log any
+			// more; the stored bounds already fold them in.
+			record.LastCompactedEvent = record.Evidence[0].Attempt - 1
+		}
+		records = append(records, record)
+	}
+	snapshot := Snapshot{Version: SnapshotVersion, CreatedAt: legacy.CreatedAt, Records: records}
+	if err := snapshot.Validate(); err != nil {
+		return Snapshot{}, err
+	}
+	return snapshot, nil
+}
+
+// MigrateSnapshotFile reads a v1, v2 or v3 snapshot from inPath and writes the
+// migrated v3 snapshot to outPath. The source is only read, never modified,
+// and the destination is replaced atomically through a temporary-file rename,
+// so an interrupted migration leaves either the old or the new destination
+// and a retry converges to one unique result. Migrating a file onto itself is
+// refused: old snapshots are never destroyed in place.
+func MigrateSnapshotFile(inPath, outPath string) (Snapshot, error) {
+	if inPath == "" || outPath == "" {
+		return Snapshot{}, errors.New("migration source and destination are required")
+	}
+	inAbs, err := filepath.Abs(inPath)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	outAbs, err := filepath.Abs(outPath)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if inAbs == outAbs {
+		return Snapshot{}, errors.New("refusing to migrate snapshot in place: source and destination must differ")
+	}
+	if inInfo, err := os.Stat(inPath); err == nil {
+		if outInfo, statErr := os.Stat(outPath); statErr == nil && os.SameFile(inInfo, outInfo) {
+			return Snapshot{}, errors.New("refusing to migrate snapshot in place: source and destination resolve to the same file")
+		}
+	}
+	file, err := os.Open(inPath)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	snapshot, err := ReadSnapshot(file)
+	file.Close()
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if err := WriteSnapshotFile(outPath, snapshot); err != nil {
+		return Snapshot{}, err
+	}
+	return snapshot, nil
 }
 
 func migrateV1(legacy SnapshotV1) (Snapshot, error) {
@@ -209,6 +312,10 @@ func migrateV1(legacy SnapshotV1) (Snapshot, error) {
 		}
 	}
 	record.LastAttempt = lastAttempt
+	// A v1 file is a complete history: nothing was ever compacted from it,
+	// so the watermark stays zero and recovery replays every event. V1 never
+	// recorded the signing key, so the key generation stays unknown.
+	record.PendingAttemptBoundary = lastAttempt
 	snapshot := Snapshot{Version: SnapshotVersion, CreatedAt: created, Records: []Record{record}}
 	if err := snapshot.Validate(); err != nil {
 		return Snapshot{}, err

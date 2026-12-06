@@ -61,12 +61,15 @@ func TestLegacyV1Migration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if snapshot.Version != 2 || len(snapshot.Records) != 1 {
+	if snapshot.Version != 3 || len(snapshot.Records) != 1 {
 		t.Fatalf("unexpected snapshot %#v", snapshot)
 	}
 	record := snapshot.Records[0]
 	if record.PublishedDatagram != 1200 || record.ProvenTooBig != 1401 || len(record.Evidence) != 2 {
 		t.Fatalf("unexpected migrated record %#v", record)
+	}
+	if record.PendingAttemptBoundary != record.LastAttempt || record.LastCompactedEvent != 0 || record.KeyGeneration != "" {
+		t.Fatalf("unexpected migrated v3 watermarks %#v", record)
 	}
 }
 

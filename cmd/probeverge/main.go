@@ -260,8 +260,8 @@ func sampleV1(args []string) error {
 
 func replay(args []string) error {
 	flags := flag.NewFlagSet("replay", flag.ContinueOnError)
-	in := flags.String("in", "fixtures/evidence-v1.json", "v1 or v2 snapshot")
-	out := flags.String("out", "", "optional migrated v2 destination")
+	in := flags.String("in", "fixtures/evidence-v1.json", "v1, v2 or v3 snapshot")
+	out := flags.String("out", "", "optional migrated v3 destination (never the source path)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -275,9 +275,11 @@ func replay(args []string) error {
 		return err
 	}
 	if *out != "" {
-		if err := cache.WriteSnapshotFile(*out, snapshot); err != nil {
+		migrated, err := cache.MigrateSnapshotFile(*in, *out)
+		if err != nil {
 			return err
 		}
+		snapshot = migrated
 	}
 	return writePretty(os.Stdout, map[string]any{"source": *in, "version": snapshot.Version, "records": snapshot.Records, "migrated_output": *out})
 }
