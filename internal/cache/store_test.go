@@ -88,3 +88,31 @@ func TestPinBlocksInvalidation(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestClonePreservesDeliveryReferences guards the copy semantics used by Get
+// and List: a clone must retain active lease counts so callers (route
+// transactions and audit) can see old-message leases.
+func TestClonePreservesDeliveryReferences(t *testing.T) {
+	original := Record{DeliveryRefs: map[string]uint64{"message-a": 2, "message-b": 1}}
+	cloned := original.Clone()
+	if len(cloned.DeliveryRefs) != 2 || cloned.DeliveryRefs["message-a"] != 2 || cloned.DeliveryRefs["message-b"] != 1 {
+		t.Fatalf("clone dropped lease references: %#v", cloned.DeliveryRefs)
+	}
+	// Mutating the clone must not alias the original map.
+	cloned.DeliveryRefs["message-a"] = 9
+	if original.DeliveryRefs["message-a"] != 2 {
+		t.Fatal("clone aliased the original lease map")
+	}
+
+	store := NewStore(time.Now, &MemoryJournal{})
+	if _, err := store.Seed(identity(), 576, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Pin(identity(), "message-a"); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := store.Get(identity())
+	if !ok || got.DeliveryRefs["message-a"] != 1 {
+		t.Fatalf("Get lost the pinned lease: %#v ok=%v", got.DeliveryRefs, ok)
+	}
+}

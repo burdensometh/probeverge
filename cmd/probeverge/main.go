@@ -23,6 +23,7 @@ import (
 	"probeverge/internal/fragment"
 	pathspec "probeverge/internal/path"
 	"probeverge/internal/probe"
+	"probeverge/internal/routetx"
 )
 
 const usage = `ProbeVerge measures safe datagram sizes on an owned loopback route and
@@ -75,7 +76,8 @@ func serve(args []string) error {
 	configPath := flags.String("config", "", "optional strict JSON service configuration")
 	listen := flags.String("listen", "127.0.0.1:8088", "HTTP loopback listen address")
 	journalPath := flags.String("journal", "", "optional evidence journal path")
-	autoRoute := flags.Bool("auto-route", true, "register a demo loopback route at startup")
+	routeJournalPath := flags.String("route-journal", "", "optional durable route transaction log path (enables crash recovery of route registration/transition)")
+	autoRoute := flags.Bool("auto-route", true, "register a demo loopback route at startup when recovery restored none")
 	maxDatagram := flags.Int("route-max", 1437, "demo route maximum datagram")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -91,6 +93,9 @@ func serve(args []string) error {
 		}
 		defer service.Close()
 		log.Printf("loaded %d configured loopback route(s)", len(routes))
+		if *routeJournalPath != "" {
+			return fmt.Errorf("--route-journal is supported with flag-driven serve or route_journal.path in the config file; got both --config and --route-journal")
+		}
 		return runHTTP(service, config.HTTP.Listen, time.Duration(config.HTTP.RequestTimeout), config.HTTP.MaxBodyBytes)
 	}
 	var journal cache.Journal = cache.NopJournal{}
@@ -101,12 +106,33 @@ func serve(args []string) error {
 		}
 		journal = fileJournal
 	}
-	service, err := control.NewService(control.Options{Journal: journal})
+	options := control.Options{Journal: journal}
+	if *routeJournalPath != "" {
+		routeLog, err := routetx.NewFileLog(*routeJournalPath, 0o600)
+		if err != nil {
+			return err
+		}
+		options.RouteLog = routeLog
+	}
+	service, err := control.NewService(options)
 	if err != nil {
 		return err
 	}
 	defer service.Close()
-	if *autoRoute {
+	if *routeJournalPath != "" {
+		report, err := service.RecoverRouteTransactions()
+		if err != nil {
+			return fmt.Errorf("recover route transactions: %w", err)
+		}
+		for _, decision := range report.Decisions {
+			log.Printf("route tx %s (%s): %s %s", decision.TxID, decision.Kind, decision.Action, decision.Identity)
+		}
+		if report.TornTail {
+			log.Printf("route transaction log ended with a torn fragment; last incomplete intent was rolled back")
+		}
+		log.Printf("route recovery: continued=%d rolled_back=%d settled=%d active_routes=%d", report.Continued, report.RolledBack, report.Settled, report.Routes)
+	}
+	if *autoRoute && len(service.Routes()) == 0 {
 		if _, err := service.RegisterRoute(control.RegisterRouteRequest{Definition: defaultDefinition(*maxDatagram)}); err != nil {
 			return err
 		}

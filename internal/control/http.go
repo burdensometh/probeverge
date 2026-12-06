@@ -38,6 +38,9 @@ func (a API) Handler() (http.Handler, error) {
 	mux.HandleFunc("GET /v1/routes", a.routes)
 	mux.HandleFunc("POST /v1/routes", a.registerRoute)
 	mux.HandleFunc("POST /v1/routes/transition", a.transitionRoute)
+	mux.HandleFunc("GET /v1/routes/transactions", a.routeTransactions)
+	mux.HandleFunc("GET /v1/routes/transactions/{id}", a.routeTransaction)
+	mux.HandleFunc("POST /v1/routes/recover", a.recoverRouteTransactions)
 	mux.HandleFunc("POST /v1/probes", a.measure)
 	mux.HandleFunc("POST /v1/fragments", a.split)
 	mux.HandleFunc("POST /v1/deliveries", a.deliver)
@@ -110,6 +113,28 @@ func (a API) transitionRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, view)
+}
+
+func (a API) routeTransactions(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"transactions": a.Service.RouteTransactions()})
+}
+
+func (a API) routeTransaction(w http.ResponseWriter, r *http.Request) {
+	view, ok := a.Service.GetRouteTransaction(r.PathValue("id"))
+	if !ok {
+		writeProblem(w, http.StatusNotFound, "transaction_not_found", errors.New("route transaction not found"))
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+func (a API) recoverRouteTransactions(w http.ResponseWriter, _ *http.Request) {
+	report, err := a.Service.RecoverRouteTransactions()
+	if err != nil {
+		writeProblem(w, http.StatusConflict, "route_recovery", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
 }
 
 type measureRequest struct {

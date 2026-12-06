@@ -128,10 +128,15 @@ func (r Record) Active(now time.Time) bool {
 func (r Record) Clone() Record {
 	r.Evidence = append([]Evidence(nil), r.Evidence...)
 	if r.DeliveryRefs != nil {
-		r.DeliveryRefs = make(map[string]uint64, len(r.DeliveryRefs))
-		for id, count := range r.DeliveryRefs {
-			r.DeliveryRefs[id] = count
+		// Copy from the ORIGINAL map before overwriting the field: assigning
+		// a fresh map to r.DeliveryRefs first would make the range loop visit
+		// the empty destination and silently drop every lease reference.
+		source := r.DeliveryRefs
+		refs := make(map[string]uint64, len(source))
+		for id, count := range source {
+			refs[id] = count
 		}
+		r.DeliveryRefs = refs
 	}
 	return r
 }

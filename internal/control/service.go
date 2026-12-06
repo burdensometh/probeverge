@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"probeverge/internal/assembly"
@@ -15,13 +16,15 @@ import (
 	"probeverge/internal/fragment"
 	pathspec "probeverge/internal/path"
 	"probeverge/internal/probe"
+	"probeverge/internal/routetx"
 	"probeverge/internal/verify"
 )
 
 type RouteView struct {
-	Definition pathspec.Definition `json:"definition"`
-	Evidence   *cache.Record       `json:"evidence,omitempty"`
-	Router     string              `json:"router,omitempty"`
+	Definition  pathspec.Definition `json:"definition"`
+	Evidence    *cache.Record       `json:"evidence,omitempty"`
+	Router      string              `json:"router,omitempty"`
+	Transaction *TxView             `json:"transaction,omitempty"`
 }
 
 type Delivery struct {
@@ -37,17 +40,46 @@ type Delivery struct {
 	ByteEqual        bool               `json:"byte_equal"`
 }
 
+// routeEntry is one complete, fully wired route generation. It is the atomic
+// visibility unit: a map swap under Service.mu publishes the whole entry at
+// once, so observers never see a registry definition without its router or a
+// router without its transport.
+type routeEntry struct {
+	identity   pathspec.Identity
+	definition pathspec.Definition
+	router     Router
+	transport  pathspec.UDPTransport
+	txID       string
+}
+
 type Service struct {
-	mu         sync.RWMutex
-	now        func() time.Time
-	registry   *pathspec.Registry
-	store      *cache.Store
-	keys       *verify.Keyring
-	engine     *probe.Engine
-	probes     *probe.Service
-	assembly   *assembly.Manager
-	routers    map[string]*pathspec.LoopbackRouter
-	transports map[string]pathspec.UDPTransport
+	mu       sync.RWMutex // guards routes, the visible route table
+	now      func() time.Time
+	registry *pathspec.Registry
+	store    *cache.Store
+	keys     *verify.Keyring
+	engine   *probe.Engine
+	probes   *probe.Service
+	assembly *assembly.Manager
+	// routes is the visibility frontier keyed by full Identity canonical
+	// (key + generation), used by assembly/policy and Route(identity).
+	routes map[string]*routeEntry
+	// routeKeys is the same entries keyed by path Key canonical (without
+	// generation), used by Measure(Key) and transition resolution. The two
+	// indexes are updated together under mu so they never disagree.
+	routeKeys map[string]*routeEntry
+
+	// Transaction machinery. txMu guards txs/idem/inflight and serializes
+	// commit decisions. Lock order is per-tx mutex -> txMu -> mu; recovery
+	// and Close snapshot under txMu and release it before touching a tx.
+	txMu          sync.Mutex
+	txSeq         atomic.Uint64
+	txLog         routetx.Log
+	txs           map[string]*RouteTx
+	idem          map[string]string
+	inflight      map[string]*idemCall
+	retired       map[string]RetiredEvidence
+	routerFactory RouterFactory
 }
 
 type Options struct {
@@ -57,6 +89,13 @@ type Options struct {
 	ReceiptKey   []byte
 	ProbeConfig  probe.Config
 	Limits       assembly.Limits
+	// RouteLog persists prepare/commit/abort route transactions. When nil an
+	// in-memory log is used (enough for a single process and tests).
+	RouteLog routetx.Log
+	// RouterFactory starts the UDP router for a prepared transaction. Tests
+	// inject a failing or instrumented factory here; production uses the real
+	// loopback router.
+	RouterFactory RouterFactory
 }
 
 func NewService(options Options) (*Service, error) {
@@ -92,10 +131,25 @@ func NewService(options Options) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	routeLog := options.RouteLog
+	if routeLog == nil {
+		routeLog = routetx.NewMemoryLog()
+	}
+	routerFactory := options.RouterFactory
+	if routerFactory == nil {
+		routerFactory = defaultRouterFactory
+	}
 	service := &Service{
 		now: options.Now, registry: pathspec.NewRegistry(options.Now), store: store,
-		keys: keys, engine: engine, probes: probes, routers: make(map[string]*pathspec.LoopbackRouter),
-		transports: make(map[string]pathspec.UDPTransport),
+		keys: keys, engine: engine, probes: probes,
+		routes:        make(map[string]*routeEntry),
+		routeKeys:     make(map[string]*routeEntry),
+		txLog:         routeLog,
+		txs:           make(map[string]*RouteTx),
+		idem:          make(map[string]string),
+		inflight:      make(map[string]*idemCall),
+		retired:       make(map[string]RetiredEvidence),
+		routerFactory: routerFactory,
 	}
 	manager, err := assembly.NewManager(options.Limits, service.fragmentPolicy, store, options.Now)
 	if err != nil {
@@ -105,57 +159,84 @@ func NewService(options Options) (*Service, error) {
 	return service, nil
 }
 
+// Close stops every committed router and aborts any transaction left in the
+// prepared state. All routers are closed even if one close fails; the returned
+// error aggregates every failure with its route identity so shutdown outcomes
+// stay explainable instead of losing the first error or leaking sockets.
 func (s *Service) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var first error
-	for id, router := range s.routers {
-		if err := router.Close(); err != nil && first == nil {
-			first = fmt.Errorf("close router %s: %w", id, err)
+	// Snapshot unfinished transactions under txMu, then release it before
+	// calling Abort (which takes the per-transaction lock).
+	s.txMu.Lock()
+	var pending []*RouteTx
+	for _, tx := range s.txs {
+		if tx.State() == routetx.StatePrepared {
+			pending = append(pending, tx)
 		}
 	}
-	s.routers = make(map[string]*pathspec.LoopbackRouter)
-	s.transports = make(map[string]pathspec.UDPTransport)
-	return first
+	s.txMu.Unlock()
+
+	var errs []error
+	for _, tx := range pending {
+		if err := tx.Abort(errors.New("service shutdown aborted prepared transaction")); err != nil {
+			errs = append(errs, fmt.Errorf("abort route transaction %s: %w", tx.ID(), err))
+		}
+	}
+
+	s.mu.Lock()
+	entries := make([]*routeEntry, 0, len(s.routes))
+	for _, entry := range s.routes {
+		entries = append(entries, entry)
+	}
+	s.routes = make(map[string]*routeEntry)
+	s.routeKeys = make(map[string]*routeEntry)
+	s.mu.Unlock()
+
+	for _, entry := range entries {
+		if err := entry.router.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close router %s at %s: %w", entry.identity.Canonical(), entry.router.Address(), err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// putRouteEntryLocked publishes an entry in both indexes. Caller must hold s.mu
+// for writing (or be in the single-threaded construction path).
+func (s *Service) putRouteEntryLocked(entry *routeEntry) {
+	s.routes[entry.identity.Canonical()] = entry
+	s.routeKeys[entry.definition.Key.Canonical()] = entry
+}
+
+// removeRouteEntryLocked removes an entry from both indexes.
+func (s *Service) removeRouteEntryLocked(entry *routeEntry) {
+	delete(s.routes, entry.identity.Canonical())
+	delete(s.routeKeys, entry.definition.Key.Canonical())
 }
 
 type RegisterRouteRequest struct {
 	Definition pathspec.Definition      `json:"definition"`
 	Listen     string                   `json:"listen,omitempty"`
 	Actions    []pathspec.PlannedAction `json:"actions,omitempty"`
+	// IdempotencyKey uniquely identifies the registration intent. Retrying the
+	// same key with the same payload returns the original transaction result
+	// without starting a second router; reuse with a different payload is a
+	// conflict. When empty, the route uniqueness check provides the guarantee.
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
 }
 
+// RegisterRoute runs a register lifecycle transaction: validate and persist
+// the intent (prepare), start the UDP router outside the visible table, then
+// atomically publish registry definition + router + transport (commit). Any
+// failure before commit aborts the staged router and leaves the route set
+// unchanged.
 func (s *Service) RegisterRoute(request RegisterRouteRequest) (RouteView, error) {
-	definition := request.Definition
-	if definition.Generation == 0 {
-		definition.Generation = 1
-	}
-	if definition.CreatedAt.IsZero() {
-		definition.CreatedAt = s.now().UTC()
-	}
-	if definition.EvidenceTTL == 0 {
-		definition.EvidenceTTL = s.engine.Config.EvidenceTTL
-	}
-	definition.Key.Target = normalizeEndpoint(definition.Key.Target, definition.Key.Family)
-	definition.Key.Source = normalizeEndpoint(definition.Key.Source, definition.Key.Family)
-	registered, err := s.registry.Register(definition)
-	if err != nil {
-		return RouteView{}, err
-	}
-	plan, err := pathspec.NewActionPlan(request.Actions)
-	if err != nil {
-		return RouteView{}, err
-	}
-	router, err := pathspec.StartLoopbackRouter(pathspec.RouterConfig{Definition: registered, Listen: request.Listen, Keyring: s.keys, Plan: plan, Now: s.now})
-	if err != nil {
-		return RouteView{}, err
-	}
-	identityKey := registered.Identity().Canonical()
-	s.mu.Lock()
-	s.routers[identityKey] = router
-	s.transports[identityKey] = pathspec.UDPTransport{Address: router.Address(), Timeout: s.engine.Config.AttemptTimeout}
-	s.mu.Unlock()
-	return RouteView{Definition: registered, Router: router.Address()}, nil
+	return s.runChange(RouteChange{
+		Kind:           routetx.KindRegister,
+		IdempotencyKey: request.IdempotencyKey,
+		Definition:     request.Definition,
+		Reason:         "route registration",
+		Listen:         request.Listen,
+		Actions:        request.Actions,
+	})
 }
 
 func normalizeEndpoint(endpoint string, family pathspec.Family) string {
@@ -169,74 +250,64 @@ func normalizeEndpoint(endpoint string, family pathspec.Family) string {
 }
 
 type TransitionRouteRequest struct {
-	Current pathspec.Key             `json:"current"`
-	Next    pathspec.Definition      `json:"next"`
-	Reason  string                   `json:"reason"`
-	Listen  string                   `json:"listen,omitempty"`
-	Actions []pathspec.PlannedAction `json:"actions,omitempty"`
+	Current        pathspec.Key             `json:"current"`
+	Next           pathspec.Definition      `json:"next"`
+	Reason         string                   `json:"reason"`
+	Listen         string                   `json:"listen,omitempty"`
+	Actions        []pathspec.PlannedAction `json:"actions,omitempty"`
+	IdempotencyKey string                   `json:"idempotency_key,omitempty"`
 }
 
+// TransitionRoute runs a generation-replacement lifecycle transaction. The old
+// route stays fully visible and servable until the commit swap; the new route
+// appears as one complete entry. Old evidence leases are carried through the
+// transaction result and reconciled when their leases release.
 func (s *Service) TransitionRoute(request TransitionRouteRequest) (RouteView, error) {
-	current, ok := s.registry.Current(request.Current)
-	if !ok {
-		return RouteView{}, errors.New("current route not found")
-	}
-	request.Next.Key.Source = normalizeEndpoint(request.Next.Key.Source, request.Next.Key.Family)
-	request.Next.Key.Target = normalizeEndpoint(request.Next.Key.Target, request.Next.Key.Family)
-	change, err := s.registry.Transition(request.Current, request.Next, request.Reason)
-	if err != nil {
-		return RouteView{}, err
-	}
-	plan, err := pathspec.NewActionPlan(request.Actions)
-	if err != nil {
-		return RouteView{}, err
-	}
-	router, err := pathspec.StartLoopbackRouter(pathspec.RouterConfig{Definition: change.After, Listen: request.Listen, Keyring: s.keys, Plan: plan, Now: s.now})
-	if err != nil {
-		return RouteView{}, err
-	}
-	oldIdentity := current.Identity()
-	s.mu.Lock()
-	if oldRouter := s.routers[oldIdentity.Canonical()]; oldRouter != nil {
-		_ = oldRouter.Close()
-	}
-	delete(s.routers, oldIdentity.Canonical())
-	delete(s.transports, oldIdentity.Canonical())
-	s.routers[change.After.Identity().Canonical()] = router
-	s.transports[change.After.Identity().Canonical()] = pathspec.UDPTransport{Address: router.Address(), Timeout: s.engine.Config.AttemptTimeout}
-	s.mu.Unlock()
-	if old, exists := s.store.Get(oldIdentity); exists && len(old.DeliveryRefs) == 0 {
-		_, _ = s.store.Invalidate(oldIdentity, request.Reason)
-	}
-	return RouteView{Definition: change.After, Router: router.Address()}, nil
+	return s.runChange(RouteChange{
+		Kind:           routetx.KindTransition,
+		IdempotencyKey: request.IdempotencyKey,
+		Current:        request.Current,
+		Definition:     request.Next,
+		Reason:         request.Reason,
+		Listen:         request.Listen,
+		Actions:        request.Actions,
+	})
 }
 
 func (s *Service) Measure(ctx context.Context, key pathspec.Key) (probe.Proof, error) {
-	definition, ok := s.registry.Current(key)
-	if !ok {
-		return probe.Proof{}, errors.New("route not found")
-	}
 	s.mu.RLock()
-	transport, ok := s.transports[definition.Identity().Canonical()]
+	entry := s.routeKeys[key.Canonical()]
+	var definition pathspec.Definition
+	var transport pathspec.UDPTransport
+	if entry != nil {
+		definition = entry.definition
+		transport = entry.transport
+	}
 	s.mu.RUnlock()
-	if !ok {
-		return probe.Proof{}, errors.New("route has no active loopback transport")
+	if entry == nil {
+		return probe.Proof{}, errors.New("route not found or has no active transport")
 	}
 	return s.probes.Measure(ctx, definition, transport)
 }
 
 func (s *Service) Routes() []RouteView {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	views := make([]RouteView, 0, len(s.routers))
-	for identityKey, router := range s.routers {
-		definition := router.Definition()
-		view := RouteView{Definition: definition, Router: router.Address()}
-		if record, ok := s.store.Get(definition.Identity()); ok {
+	entries := make([]*routeEntry, 0, len(s.routes))
+	for _, entry := range s.routes {
+		entries = append(entries, entry)
+	}
+	s.mu.RUnlock()
+	views := make([]RouteView, 0, len(entries))
+	for _, entry := range entries {
+		view := RouteView{Definition: entry.definition, Router: entry.router.Address()}
+		if record, ok := s.store.Get(entry.identity); ok {
 			copyRecord := record
 			view.Evidence = &copyRecord
 		}
-		_ = identityKey
+		if tx := s.transactionByID(entry.txID); tx != nil {
+			txView := tx.TxView()
+			view.Transaction = &txView
+		}
 		views = append(views, view)
 	}
 	sort.Slice(views, func(i, j int) bool {
@@ -247,14 +318,18 @@ func (s *Service) Routes() []RouteView {
 
 func (s *Service) Route(identity pathspec.Identity) (RouteView, bool) {
 	s.mu.RLock()
-	router, ok := s.routers[identity.Canonical()]
+	entry, ok := s.routes[identity.Canonical()]
 	s.mu.RUnlock()
 	if !ok {
 		return RouteView{}, false
 	}
-	view := RouteView{Definition: router.Definition(), Router: router.Address()}
+	view := RouteView{Definition: entry.definition, Router: entry.router.Address()}
 	if record, exists := s.store.Get(identity); exists {
 		view.Evidence = &record
+	}
+	if tx := s.transactionByID(entry.txID); tx != nil {
+		txView := tx.TxView()
+		view.Transaction = &txView
 	}
 	return view, true
 }
@@ -333,9 +408,29 @@ func (s *Service) Message(id string) (assembly.MessageView, []byte, bool) {
 	return view, data, true
 }
 
-func (s *Service) Acknowledge(id string) error { return s.assembly.Acknowledge(id) }
+// Acknowledge releases the completed message's evidence lease. Once the lease
+// is gone, any old-generation evidence retired by a transition is reconciled
+// (invalidated durably) so the retired path converges to an explained state.
+func (s *Service) Acknowledge(id string) error {
+	if err := s.assembly.Acknowledge(id); err != nil {
+		return err
+	}
+	if view, ok := s.assembly.View(id); ok {
+		s.reconcileRetiredEvidence(view.Identity)
+	}
+	return nil
+}
 
-func (s *Service) Cleanup() (assembly.CleanupResult, error) { return s.assembly.Cleanup() }
+// Cleanup removes idle messages and releases their leases; afterwards retired
+// evidence whose last lease was just released is invalidated.
+func (s *Service) Cleanup() (assembly.CleanupResult, error) {
+	result, err := s.assembly.Cleanup()
+	if err != nil {
+		return result, err
+	}
+	s.reconcileRetiredEvidence(pathspec.Identity{})
+	return result, nil
+}
 
 func (s *Service) Snapshot() cache.Snapshot { return s.store.Snapshot() }
 

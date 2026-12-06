@@ -36,8 +36,8 @@ func (s *Service) Status(recentPerRoute, largestMessages int) Status {
 	report := s.Audit()
 	status := Status{At: s.now().UTC(), Healthy: report.Healthy, RouteCount: report.Routes, Assembly: s.assembly.Stats(largestMessages)}
 	s.mu.RLock()
-	for _, router := range s.routers {
-		summary := router.Summary(recentPerRoute)
+	for _, entry := range s.routes {
+		summary := entry.router.Summary(recentPerRoute)
 		status.ProbeEvents += summary.Observations
 		status.Routers = append(status.Routers, summary)
 	}

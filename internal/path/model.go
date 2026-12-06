@@ -187,39 +187,62 @@ func (r *Registry) Register(def Definition) (Definition, error) {
 	return def, nil
 }
 
+// PlanTransition validates a transition against the current registry and
+// resolves the exact after-definition (assigned generation and timestamp)
+// without mutating registry state. The transaction layer persists this
+// resolved intent before allocating resources, so crash recovery can replay
+// the identical operation.
+func (r *Registry) PlanTransition(old Key, next Definition, reason string) (Definition, Change, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.planTransitionLocked(old, next, reason)
+}
+
 // Transition creates a new generation. The key may change when the route ID or
 // family changes, but source/target must continue to describe the same logical
 // loopback endpoints.
 func (r *Registry) Transition(old Key, next Definition, reason string) (Change, error) {
-	if strings.TrimSpace(reason) == "" {
-		return Change{}, errors.New("transition reason is required")
-	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	after, change, err := r.planTransitionLocked(old, next, reason)
+	if err != nil {
+		return Change{}, err
+	}
+	oldID := old.Canonical()
+	nextID := after.Key.Canonical()
+	delete(r.current, oldID)
+	r.current[nextID] = after
+	r.history[change.Before.Key.Source+"->"+change.Before.Key.Target] = append(r.history[change.Before.Key.Source+"->"+change.Before.Key.Target], change)
+	return change, nil
+}
+
+// planTransitionLocked performs validation and builds the prospective change.
+// Callers must hold r.mu (read or write lock).
+func (r *Registry) planTransitionLocked(old Key, next Definition, reason string) (Definition, Change, error) {
+	if strings.TrimSpace(reason) == "" {
+		return Definition{}, Change{}, errors.New("transition reason is required")
+	}
 	oldID := old.Canonical()
 	current, ok := r.current[oldID]
 	if !ok {
-		return Change{}, fmt.Errorf("unknown current route: %s", oldID)
+		return Definition{}, Change{}, fmt.Errorf("unknown current route: %s", oldID)
 	}
 	if next.Key.Source != current.Key.Source || next.Key.Target != current.Key.Target {
-		return Change{}, errors.New("transition cannot change logical source or target")
+		return Definition{}, Change{}, errors.New("transition cannot change logical source or target")
 	}
 	next.Generation = current.Generation + 1
 	if next.CreatedAt.IsZero() {
 		next.CreatedAt = r.now().UTC()
 	}
 	if err := next.Validate(); err != nil {
-		return Change{}, err
+		return Definition{}, Change{}, err
 	}
 	nextID := next.Key.Canonical()
 	if other, exists := r.current[nextID]; exists && nextID != oldID {
-		return Change{}, fmt.Errorf("target route key already active at generation %d", other.Generation)
+		return Definition{}, Change{}, fmt.Errorf("target route key already active at generation %d", other.Generation)
 	}
-	delete(r.current, oldID)
-	r.current[nextID] = next
 	change := Change{Before: current, After: next, Reason: reason, At: r.now().UTC()}
-	r.history[current.Key.Source+"->"+current.Key.Target] = append(r.history[current.Key.Source+"->"+current.Key.Target], change)
-	return change, nil
+	return next, change, nil
 }
 
 func (r *Registry) Current(key Key) (Definition, bool) {

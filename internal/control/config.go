@@ -14,6 +14,7 @@ import (
 	"probeverge/internal/cache"
 	pathspec "probeverge/internal/path"
 	"probeverge/internal/probe"
+	"probeverge/internal/routetx"
 )
 
 type Duration time.Duration
@@ -44,7 +45,11 @@ type FileConfig struct {
 	Probe    ProbeFileConfig    `json:"probe"`
 	Assembly AssemblyFileConfig `json:"assembly"`
 	Journal  JournalConfig      `json:"journal"`
-	Routes   []RouteConfig      `json:"routes"`
+	// RouteJournal optionally persists the prepare/commit/abort route
+	// transaction log so a restart can continue committed changes or roll
+	// back prepared-but-uncommitted ones.
+	RouteJournal JournalConfig `json:"route_journal,omitempty"`
+	Routes       []RouteConfig `json:"routes"`
 }
 
 type HTTPConfig struct {
@@ -205,11 +210,19 @@ func (c FileConfig) Start(now func() time.Time) (*Service, []RouteView, error) {
 		}
 		journal = fileJournal
 	}
+	var routeLog routetx.Log
+	if c.RouteJournal.Path != "" {
+		fileLog, err := routetx.NewFileLog(c.RouteJournal.Path, 0o600)
+		if err != nil {
+			return nil, nil, err
+		}
+		routeLog = fileLog
+	}
 	var key []byte
 	if c.Receipt.KeyHex != "" {
 		key, _ = hex.DecodeString(c.Receipt.KeyHex)
 	}
-	service, err := NewService(Options{Now: now, Journal: journal, ReceiptKeyID: c.Receipt.KeyID, ReceiptKey: key, ProbeConfig: c.ProbeConfig(), Limits: c.AssemblyLimits()})
+	service, err := NewService(Options{Now: now, Journal: journal, RouteLog: routeLog, ReceiptKeyID: c.Receipt.KeyID, ReceiptKey: key, ProbeConfig: c.ProbeConfig(), Limits: c.AssemblyLimits()})
 	if err != nil {
 		return nil, nil, err
 	}

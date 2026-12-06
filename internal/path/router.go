@@ -126,6 +126,7 @@ type LoopbackRouter struct {
 	observations []RouterObservation
 	closed       chan struct{}
 	closeOnce    sync.Once
+	closeErr     error
 }
 
 type RouterConfig struct {
@@ -174,14 +175,20 @@ func (r *LoopbackRouter) Address() string { return r.conn.LocalAddr().String() }
 
 func (r *LoopbackRouter) Definition() Definition { return r.def }
 
+// Close stops the router socket. The first close performs the shutdown and
+// records the underlying error; subsequent calls return that same outcome so
+// callers (transaction commit, abort and service shutdown) can report an
+// explainable close result instead of a fresh nil.
 func (r *LoopbackRouter) Close() error {
-	var err error
 	r.closeOnce.Do(func() {
 		close(r.closed)
-		err = r.conn.Close()
+		r.closeErr = r.conn.Close()
 	})
-	return err
+	return r.closeErr
 }
+
+// CloseError returns the error recorded by the first Close call, if any.
+func (r *LoopbackRouter) CloseError() error { return r.closeErr }
 
 func (r *LoopbackRouter) Observations() []RouterObservation {
 	r.mu.Lock()
