@@ -5,13 +5,18 @@ import (
 	"fmt"
 	"time"
 
+	"probeverge/internal/budget"
 	pathspec "probeverge/internal/path"
 )
 
 type FragmentPolicy struct {
 	Identity          pathspec.Identity
 	PublishedDatagram int
+	// ProtocolOverhead is the legacy lump overhead. It is used when Contract
+	// is nil (hand-built policies and older callers); production policies
+	// populate Contract so every consumer shares one versioned calculation.
 	ProtocolOverhead  int
+	Contract          *budget.Contract
 	AllowedContracts  map[string]bool
 	AllowLegacyV1     bool
 	EvidenceUpdatedAt time.Time
@@ -45,20 +50,29 @@ func (p FragmentPolicy) Verify(frame Frame) FragmentVerdict {
 	if err := p.Identity.Validate(); err != nil {
 		return reject("policy_invalid", err.Error())
 	}
+	if p.Contract != nil {
+		if err := p.Contract.Validate(); err != nil {
+			return reject("policy_invalid", err.Error())
+		}
+	}
+	if code, detail, ok := p.checkContractVersion(frame.Header); !ok {
+		return reject(code, detail)
+	}
 	if frame.Header.PathDigest != p.Identity.Key.Digest() {
 		return reject("path_mismatch", "fragment belongs to another path")
 	}
 	if frame.Header.Generation != p.Identity.Generation {
 		return reject("generation_mismatch", fmt.Sprintf("got %d want %d", frame.Header.Generation, p.Identity.Generation))
 	}
-	if p.PublishedDatagram <= 0 || p.ProtocolOverhead < 0 || p.PublishedDatagram <= p.ProtocolOverhead {
+	overhead := p.contractOverhead()
+	if p.PublishedDatagram <= 0 || overhead < 0 || p.PublishedDatagram <= overhead {
 		return reject("policy_invalid", "published datagram leaves no payload")
 	}
 	if frame.Header.PublishedBudget != p.PublishedDatagram {
 		return reject("budget_mismatch", fmt.Sprintf("got %d want %d", frame.Header.PublishedBudget, p.PublishedDatagram))
 	}
-	if len(frame.Payload)+p.ProtocolOverhead > p.PublishedDatagram {
-		return reject("fragment_too_large", fmt.Sprintf("payload %d plus overhead %d exceeds %d", len(frame.Payload), p.ProtocolOverhead, p.PublishedDatagram))
+	if len(frame.Payload)+overhead > p.PublishedDatagram {
+		return reject("fragment_too_large", fmt.Sprintf("payload %d plus overhead %d exceeds %d", len(frame.Payload), overhead, p.PublishedDatagram))
 	}
 	if Digest(frame.Payload) != frame.Header.PayloadDigest {
 		return reject("payload_digest_mismatch", "payload bytes do not match header digest")

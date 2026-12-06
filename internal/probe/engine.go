@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"probeverge/internal/budget"
 	"probeverge/internal/cache"
 	pathspec "probeverge/internal/path"
 	"probeverge/internal/verify"
@@ -89,10 +90,14 @@ type Proof struct {
 	PublishedDatagram int               `json:"published_datagram"`
 	ProvenSafe        int               `json:"proven_safe"`
 	ProvenTooBig      int               `json:"proven_too_big,omitempty"`
-	Attempts          []Attempt         `json:"attempts"`
-	StartedAt         time.Time         `json:"started_at"`
-	CompletedAt       time.Time         `json:"completed_at"`
-	FallbackReason    string            `json:"fallback_reason,omitempty"`
+	// BudgetContract is the versioned packet budget the probe sizes were
+	// declared against; it is the same contract the splitter and receiver
+	// consume.
+	BudgetContract *budget.Contract `json:"budget_contract,omitempty"`
+	Attempts       []Attempt        `json:"attempts"`
+	StartedAt      time.Time        `json:"started_at"`
+	CompletedAt    time.Time        `json:"completed_at"`
+	FallbackReason string           `json:"fallback_reason,omitempty"`
 }
 
 func (p Proof) Validate() error {
@@ -148,8 +153,12 @@ func (e *Engine) Run(ctx context.Context, def pathspec.Definition, transport Tra
 	if transport == nil {
 		return Proof{}, errors.New("probe transport is required")
 	}
-	if e.Config.ConservativeDatagram <= def.PacketOverhead() {
-		return Proof{}, fmt.Errorf("conservative datagram %d leaves no payload after overhead %d", e.Config.ConservativeDatagram, def.PacketOverhead())
+	contract, contractErr := budget.FromDefinition(def)
+	if contractErr != nil {
+		return Proof{}, contractErr
+	}
+	if e.Config.ConservativeDatagram <= contract.Overhead() {
+		return Proof{}, fmt.Errorf("conservative datagram %d leaves no payload after overhead %d", e.Config.ConservativeDatagram, contract.Overhead())
 	}
 	identity := def.Identity()
 	record, ok := e.Store.Get(identity)
@@ -166,7 +175,7 @@ func (e *Engine) Run(ctx context.Context, def pathspec.Definition, transport Tra
 	if bounds.TooBig > bounds.Ceiling+1 {
 		bounds.TooBig = 0
 	}
-	proof := Proof{Identity: identity, StartedAt: e.Now().UTC()}
+	proof := Proof{Identity: identity, BudgetContract: &contract, StartedAt: e.Now().UTC()}
 	baseAttempt := record.LastAttempt
 	var fallbackReason string
 	for len(proof.Attempts) < e.Config.MaximumAttempts {

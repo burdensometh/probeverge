@@ -9,16 +9,31 @@ import (
 	"sort"
 	"time"
 
+	"probeverge/internal/budget"
 	"probeverge/internal/cache"
 	pathspec "probeverge/internal/path"
 )
 
 type Budget struct {
-	Identity          pathspec.Identity `json:"identity"`
-	PublishedDatagram int               `json:"published_datagram"`
-	ProtocolOverhead  int               `json:"protocol_overhead"`
-	PayloadCapacity   int               `json:"payload_capacity"`
-	EvidenceUpdatedAt time.Time         `json:"evidence_updated_at"`
+	Identity pathspec.Identity `json:"identity"`
+	// Contract is the versioned packet-budget contract this budget was
+	// derived from. Hand-built budgets (tests, bench) may leave it zero;
+	// Validate still checks the legacy scalar arithmetic invariants.
+	Contract          budget.Contract `json:"contract"`
+	PublishedDatagram int             `json:"published_datagram"`
+	ProtocolOverhead  int             `json:"protocol_overhead"`
+	PayloadCapacity   int             `json:"payload_capacity"`
+	EvidenceUpdatedAt time.Time       `json:"evidence_updated_at"`
+}
+
+// ContractVersion returns the budget contract version bound to frames split
+// under this budget, defaulting to the current version for hand-built
+// budgets that only carry the legacy scalar fields.
+func (b Budget) ContractVersion() int {
+	if b.Contract.Version > 0 {
+		return b.Contract.Version
+	}
+	return budget.CurrentVersion
 }
 
 func NewBudget(def pathspec.Definition, record cache.Record) (Budget, error) {
@@ -34,11 +49,22 @@ func NewBudget(def pathspec.Definition, record cache.Record) (Budget, error) {
 	if record.PublishedDatagram <= 0 || record.PublishedDatagram > record.ProvenSafe {
 		return Budget{}, errors.New("record has no valid published datagram")
 	}
-	capacity := record.PublishedDatagram - def.PacketOverhead()
-	if capacity <= 0 {
-		return Budget{}, fmt.Errorf("published datagram %d leaves no payload after overhead %d", record.PublishedDatagram, def.PacketOverhead())
+	contract, err := budget.FromDefinition(def)
+	if err != nil {
+		return Budget{}, err
 	}
-	return Budget{Identity: def.Identity(), PublishedDatagram: record.PublishedDatagram, ProtocolOverhead: def.PacketOverhead(), PayloadCapacity: capacity, EvidenceUpdatedAt: record.UpdatedAt}, nil
+	capacity := contract.PayloadCapacity(record.PublishedDatagram)
+	if capacity <= 0 {
+		return Budget{}, fmt.Errorf("published datagram %d leaves no payload after overhead %d", record.PublishedDatagram, contract.Overhead())
+	}
+	return Budget{
+		Identity:          def.Identity(),
+		Contract:          contract,
+		PublishedDatagram: record.PublishedDatagram,
+		ProtocolOverhead:  contract.Overhead(),
+		PayloadCapacity:   capacity,
+		EvidenceUpdatedAt: record.UpdatedAt,
+	}, nil
 }
 
 func (b Budget) Validate() error {
@@ -50,6 +76,17 @@ func (b Budget) Validate() error {
 	}
 	if b.PayloadCapacity+b.ProtocolOverhead != b.PublishedDatagram {
 		return errors.New("fragmentation budget arithmetic mismatch")
+	}
+	if b.Contract.Version != 0 {
+		if err := b.Contract.Validate(); err != nil {
+			return err
+		}
+		if b.Contract.Overhead() != b.ProtocolOverhead {
+			return errors.New("budget contract overhead disagrees with protocol overhead")
+		}
+		if b.Contract.PayloadCapacity(b.PublishedDatagram) != b.PayloadCapacity {
+			return errors.New("budget contract payload capacity disagrees with fragmentation capacity")
+		}
 	}
 	return nil
 }
@@ -97,7 +134,8 @@ func Split(data []byte, budget Budget, options SplitOptions) ([]Frame, error) {
 		}
 		payload := append([]byte(nil), data[offset:end]...)
 		header := Header{
-			Version: FrameVersion, Contract: options.Contract, MessageID: options.MessageID,
+			Version: FrameVersion, Contract: options.Contract, ContractVersion: budget.ContractVersion(),
+			MessageID:  options.MessageID,
 			PathDigest: budget.Identity.Key.Digest(), Generation: budget.Identity.Generation,
 			Offset: offset, End: end, Total: len(data), Index: index, Count: count,
 			PayloadDigest: Digest(payload), MessageDigest: messageDigest,

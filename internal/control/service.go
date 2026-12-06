@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"probeverge/internal/assembly"
+	"probeverge/internal/budget"
 	"probeverge/internal/cache"
 	"probeverge/internal/fragment"
 	pathspec "probeverge/internal/path"
@@ -19,14 +20,16 @@ import (
 )
 
 type RouteView struct {
-	Definition pathspec.Definition `json:"definition"`
-	Evidence   *cache.Record       `json:"evidence,omitempty"`
-	Router     string              `json:"router,omitempty"`
+	Definition     pathspec.Definition `json:"definition"`
+	BudgetContract budget.Contract     `json:"budget_contract"`
+	Evidence       *cache.Record       `json:"evidence,omitempty"`
+	Router         string              `json:"router,omitempty"`
 }
 
 type Delivery struct {
 	MessageID        string             `json:"message_id"`
 	Identity         pathspec.Identity  `json:"identity"`
+	BudgetContract   budget.Contract    `json:"budget_contract"`
 	PublishedBudget  int                `json:"published_budget"`
 	ProtocolOverhead int                `json:"protocol_overhead"`
 	PayloadCapacity  int                `json:"payload_capacity"`
@@ -155,7 +158,7 @@ func (s *Service) RegisterRoute(request RegisterRouteRequest) (RouteView, error)
 	s.routers[identityKey] = router
 	s.transports[identityKey] = pathspec.UDPTransport{Address: router.Address(), Timeout: s.engine.Config.AttemptTimeout}
 	s.mu.Unlock()
-	return RouteView{Definition: registered, Router: router.Address()}, nil
+	return routeView(registered, router.Address(), nil), nil
 }
 
 func normalizeEndpoint(endpoint string, family pathspec.Family) string {
@@ -166,6 +169,23 @@ func normalizeEndpoint(endpoint string, family pathspec.Family) string {
 		return "[::1]:1"
 	}
 	return "127.0.0.1:1"
+}
+
+// contractFor resolves the versioned packet-budget contract for a route
+// definition. Definitions reaching the service have already been validated by
+// the registry, so a failure yields the zero contract (the caller surfaces the
+// original validation error earlier).
+func contractFor(definition pathspec.Definition) budget.Contract {
+	return budget.ForDefinition(definition)
+}
+
+func routeView(definition pathspec.Definition, routerAddress string, evidence *cache.Record) RouteView {
+	view := RouteView{Definition: definition, BudgetContract: contractFor(definition), Router: routerAddress}
+	if evidence != nil {
+		copyRecord := *evidence
+		view.Evidence = &copyRecord
+	}
+	return view
 }
 
 type TransitionRouteRequest struct {
@@ -208,7 +228,7 @@ func (s *Service) TransitionRoute(request TransitionRouteRequest) (RouteView, er
 	if old, exists := s.store.Get(oldIdentity); exists && len(old.DeliveryRefs) == 0 {
 		_, _ = s.store.Invalidate(oldIdentity, request.Reason)
 	}
-	return RouteView{Definition: change.After, Router: router.Address()}, nil
+	return routeView(change.After, router.Address(), nil), nil
 }
 
 func (s *Service) Measure(ctx context.Context, key pathspec.Key) (probe.Proof, error) {
@@ -231,13 +251,13 @@ func (s *Service) Routes() []RouteView {
 	views := make([]RouteView, 0, len(s.routers))
 	for identityKey, router := range s.routers {
 		definition := router.Definition()
-		view := RouteView{Definition: definition, Router: router.Address()}
+		var evidence *cache.Record
 		if record, ok := s.store.Get(definition.Identity()); ok {
 			copyRecord := record
-			view.Evidence = &copyRecord
+			evidence = &copyRecord
 		}
+		views = append(views, routeView(definition, router.Address(), evidence))
 		_ = identityKey
-		views = append(views, view)
 	}
 	sort.Slice(views, func(i, j int) bool {
 		return views[i].Definition.Identity().Canonical() < views[j].Definition.Identity().Canonical()
@@ -252,9 +272,10 @@ func (s *Service) Route(identity pathspec.Identity) (RouteView, bool) {
 	if !ok {
 		return RouteView{}, false
 	}
-	view := RouteView{Definition: router.Definition(), Router: router.Address()}
+	view := routeView(router.Definition(), router.Address(), nil)
 	if record, exists := s.store.Get(identity); exists {
-		view.Evidence = &record
+		copyRecord := record
+		view.Evidence = &copyRecord
 	}
 	return view, true
 }
@@ -274,18 +295,19 @@ func (s *Service) Fragment(request FragmentRequest) (Delivery, error) {
 	if err != nil {
 		return Delivery{}, err
 	}
-	budget, err := fragment.NewBudget(view.Definition, record)
+	bw, err := fragment.NewBudget(view.Definition, record)
 	if err != nil {
 		return Delivery{}, err
 	}
-	frames, err := fragment.Split(request.Data, budget, fragment.SplitOptions{MessageID: request.MessageID})
+	frames, err := fragment.Split(request.Data, bw, fragment.SplitOptions{MessageID: request.MessageID})
 	if err != nil {
 		return Delivery{}, err
 	}
 	return Delivery{
 		MessageID: frames[0].Header.MessageID, Identity: request.Identity,
-		PublishedBudget: budget.PublishedDatagram, ProtocolOverhead: budget.ProtocolOverhead,
-		PayloadCapacity: budget.PayloadCapacity, Frames: frames,
+		BudgetContract:  bw.Contract,
+		PublishedBudget: bw.PublishedDatagram, ProtocolOverhead: bw.ProtocolOverhead,
+		PayloadCapacity: bw.PayloadCapacity, Frames: frames,
 		OriginalDigest: fragment.Digest(request.Data),
 	}, nil
 }
@@ -358,10 +380,14 @@ func (s *Service) fragmentPolicy(identity pathspec.Identity, published int) (fra
 	if !ok {
 		return fragment.FragmentPolicy{}, errors.New("path generation is no longer active")
 	}
+	contract, err := budget.FromDefinition(view.Definition)
+	if err != nil {
+		return fragment.FragmentPolicy{}, err
+	}
 	return fragment.FragmentPolicy{
 		Identity: identity, PublishedDatagram: published,
-		ProtocolOverhead: view.Definition.PacketOverhead(),
-		AllowedContracts: map[string]bool{"byte-range-v2": true},
+		ProtocolOverhead: contract.Overhead(), Contract: &contract,
+		AllowedContracts: map[string]bool{budget.NameV2: true},
 		AllowLegacyV1:    false, EvidenceUpdatedAt: record.UpdatedAt,
 		MaxEvidenceAge: view.Definition.EvidenceTTL, Now: s.now,
 	}, nil

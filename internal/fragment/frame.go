@@ -19,9 +19,15 @@ const (
 	maxHeaderBytes      = 64 * 1024
 )
 
+// Header is the versioned byte-range frame envelope. Version is the frame
+// wire format version (1 = legacy, 2 = current). ContractVersion is the
+// version of the packet-budget contract whose overhead arithmetic governed
+// this frame; when absent (legacy encoded headers) it is resolved from
+// Version/Contract via budget.ResolveFrameVersion.
 type Header struct {
 	Version         int    `json:"version"`
 	Contract        string `json:"contract"`
+	ContractVersion int    `json:"contract_version,omitempty"`
 	MessageID       string `json:"message_id"`
 	PathDigest      string `json:"path_digest"`
 	Generation      uint64 `json:"generation"`

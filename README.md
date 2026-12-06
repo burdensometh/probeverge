@@ -2,6 +2,8 @@
 
 ProbeVerge measures the largest datagram that an owned loopback route has actually proved safe, then binds message fragmentation and reassembly to that route generation. It is a small infrastructure product for exercising path-MTU decisions without scanning external hosts or requiring raw-socket privileges.
 
+The packet budget is a **versioned contract** (`internal/path.Contract`, re-exported as `internal/budget.Contract`): one object carries the contract version, route family and the IP/transport/application header decomposition, and its `Overhead`/`PayloadCapacity` arithmetic is the only budget math the system performs. The probe engine consumes it when validating declared sizes and the conservative seed, the splitter consumes it for the per-fragment payload cap and stamps the contract version into every frame header, and the receive policy consumes the same contract when checking frames. A contract version mismatch is rejected with the stable `contract_version_mismatch` classification before any assembly state is written; the persisted contract writer applies the same gate before its atomic rename, leaving an existing contract file untouched on mismatch. Contract v1 (the historical lump-sum budget and `byte-range-v1` frames) remains readable and verifiable under the explicit legacy opt-in; contract v2 (`byte-range-v2`) is the current default for IPv4 and IPv6 route families.
+
 The important result is not “the last size that happened to receive a reply.” Every published value carries a proof interval for one exact path generation. A signed `ack` advances the safe lower bound, a signed `too_big` response narrows the upper bound, and an ordinary timeout remains ambiguous. Messages are split only with the current published value. Each fragment records byte range, total length, path generation, contract version, per-fragment digest and full-message digest; the assembly path rejects stale, overlapping, corrupt or cross-generation input before it counts coverage.
 
 ## What runs
@@ -65,7 +67,7 @@ Path identity includes family, route ID and logical source/target. A generation 
 5. journal persistence succeeds before a new record becomes visible;
 6. an active delivery lease prevents evidence invalidation.
 
-Fragmentation subtracts the route family, transport and application header budgets from the published datagram. The receiver checks the same published budget, path digest and generation before accepting the payload. Coverage is an ordered set of non-overlapping half-open byte intervals. A message completes only when the union is exactly `[0,total)` and the assembled SHA-256 matches the declared message digest. Repeated identical frames are idempotent; a repeated offset with different bytes and any partial overlap are rejected without changing coverage.
+Fragmentation subtracts the route family, transport and application header budgets from the published datagram using the active versioned budget contract (IPv4 IP header 20 bytes, IPv6 40). The probe's conservative-seed guard, the splitter's payload cap and the receiver's `FragmentPolicy` all derive from that same contract, so adding a header component means bumping the contract version rather than updating three independent calculations. Each frame carries its bound `contract_version`; the receiver checks the contract version, the same published budget, path digest and generation before accepting the payload, and a version mismatch is rejected before the frame can create or mutate assembly state. The v1 contract and frame shape stay decodeable and are accepted only when the policy explicitly enables legacy v1; all pre-existing rejection codes (`invalid_shape`, `legacy_disabled`, `unsupported_version`, `contract_rejected`, `policy_invalid`, `path_mismatch`, `generation_mismatch`, `budget_mismatch`, `fragment_too_large`, `payload_digest_mismatch`, `evidence_expired`) keep their meaning. Coverage is an ordered set of non-overlapping half-open byte intervals. A message completes only when the union is exactly `[0,total)` and the assembled SHA-256 matches the declared message digest. Repeated identical frames are idempotent; a repeated offset with different bytes and any partial overlap are rejected without changing coverage.
 
 ## Evidence persistence and old material
 
@@ -90,13 +92,14 @@ The deliberately small capacity creates more than sixty-five thousand frames and
 
 ## Repository map
 
-- `internal/path`: route identity, generation registry, loopback UDP router and deterministic action plans.
-- `internal/probe`: expansion/narrowing strategy, loss budget, bound transitions and per-path single-flight service.
+- `internal/path`: route identity, family header geometry, the canonical versioned packet-budget contract (`Contract`), generation registry, loopback UDP router and deterministic action plans.
+- `internal/budget`: thin versioned-contract facade re-exporting `path.Contract` plus contract codecs and the pre-overwrite version-gated file writer.
+- `internal/probe`: expansion/narrowing strategy, loss budget, bound transitions and per-path single-flight service; consumes the contract for declared-size validation.
 - `internal/cache`: evidence invariants, durable journal, v1 migration, v2 snapshots and delivery leases.
-- `internal/fragment`: byte-range frame contract, binary encoding, budget calculation and splitter.
+- `internal/fragment`: byte-range frame contract with `contract_version`, binary encoding, contract-derived budget and splitter, and receive `FragmentPolicy` verification.
 - `internal/assembly`: interval index, bounded message state, duplicate/overlap behavior and cleanup.
-- `internal/verify`: HMAC receipt binding, key rotation, fragment policy and final digest checks.
-- `internal/control`: product service and HTTP API connecting those responsibilities.
+- `internal/verify`: HMAC receipt binding, key rotation and signed probe receipt checks.
+- `internal/control`: product service and HTTP API connecting those responsibilities; resolves one contract per active route and hands it to splitting and acceptance.
 - `cmd/probeverge`: process lifecycle and user commands.
 
 The native tests cover route changes, receipt tampering, ambiguous loss, explicit too-big convergence, journal failure atomicity, old-sample migration, fragmentation budgets, out-of-order assembly, corrupt/overlapping fragments, evidence leases, the service flow and HTTP request validation.

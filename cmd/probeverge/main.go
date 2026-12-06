@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"probeverge/internal/budget"
 	"probeverge/internal/cache"
 	"probeverge/internal/control"
 	"probeverge/internal/fragment"
@@ -160,9 +161,14 @@ func validateConfig(args []string) error {
 	routes := make([]map[string]any, 0, len(config.Routes))
 	for _, route := range config.Routes {
 		definition := route.Definition(time.Unix(1, 0).UTC())
+		contract, contractErr := budget.FromDefinition(definition)
+		if contractErr != nil {
+			return contractErr
+		}
 		routes = append(routes, map[string]any{
 			"identity": definition.Identity(), "max_datagram": definition.MaxDatagram,
-			"overhead": definition.PacketOverhead(), "max_payload": definition.MaxPayload(),
+			"overhead": contract.Overhead(), "max_payload": contract.MaxPayload(definition.MaxDatagram),
+			"budget_contract": contract,
 			"planned_actions": len(route.Actions),
 		})
 	}
@@ -217,6 +223,7 @@ func demo(args []string) error {
 		"fragmentation": map[string]any{
 			"message_id": delivery.MessageID, "original_bytes": len(payload),
 			"original_digest": delivery.OriginalDigest, "frame_count": len(delivery.Frames),
+			"budget_contract":    delivery.BudgetContract,
 			"published_datagram": delivery.PublishedBudget, "payload_capacity": delivery.PayloadCapacity,
 			"completed_digest": delivery.CompletedDigest, "byte_equal": delivery.ByteEqual,
 		},

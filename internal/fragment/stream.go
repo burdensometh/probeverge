@@ -142,7 +142,7 @@ func SplitReader(ctx context.Context, reader io.Reader, budget Budget, options S
 			}
 		}
 		frame := Frame{Header: Header{
-			Version: FrameVersion, Contract: options.Contract, MessageID: options.MessageID,
+			Version: FrameVersion, Contract: options.Contract, ContractVersion: budget.ContractVersion(), MessageID: options.MessageID,
 			PathDigest: budget.Identity.Key.Digest(), Generation: budget.Identity.Generation,
 			Offset: int(offset), End: int(offset + payloadSize), Total: int(total), Index: index, Count: count,
 			PayloadDigest: Digest(payload), MessageDigest: digest, PublishedBudget: budget.PublishedDatagram,
