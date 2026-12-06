@@ -47,6 +47,14 @@ func (a API) Handler() (http.Handler, error) {
 	mux.HandleFunc("POST /v1/cleanup", a.cleanup)
 	mux.HandleFunc("GET /v1/snapshot", a.snapshot)
 	mux.HandleFunc("GET /v1/audit", a.audit)
+	mux.HandleFunc("POST /v1/dual/groups", a.dualCreate)
+	mux.HandleFunc("GET /v1/dual/groups", a.dualList)
+	mux.HandleFunc("GET /v1/dual/groups/{name}", a.dualView)
+	mux.HandleFunc("POST /v1/dual/groups/{name}/probe", a.dualProbe)
+	mux.HandleFunc("POST /v1/dual/groups/{name}/select", a.dualSelect)
+	mux.HandleFunc("POST /v1/dual/groups/{name}/fail", a.dualFail)
+	mux.HandleFunc("GET /v1/dual/groups/{name}/explain", a.dualExplain)
+	mux.HandleFunc("POST /v1/dual/deliveries", a.dualDeliver)
 	return a.withMiddleware(mux), nil
 }
 

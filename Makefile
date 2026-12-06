@@ -1,4 +1,4 @@
-.PHONY: build test demo sample replay bench
+.PHONY: build test demo dual sample replay bench
 
 build:
 	go build ./cmd/probeverge
@@ -8,6 +8,9 @@ test:
 
 demo:
 	go run ./cmd/probeverge demo
+
+dual:
+	go run ./cmd/probeverge dual
 
 sample:
 	go run ./cmd/probeverge sample-v1 --out fixtures/evidence-v1.json

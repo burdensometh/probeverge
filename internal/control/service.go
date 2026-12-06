@@ -48,6 +48,7 @@ type Service struct {
 	assembly   *assembly.Manager
 	routers    map[string]*pathspec.LoopbackRouter
 	transports map[string]pathspec.UDPTransport
+	dual       *DualService
 }
 
 type Options struct {
@@ -102,8 +103,16 @@ func NewService(options Options) (*Service, error) {
 		return nil, err
 	}
 	service.assembly = manager
+	dual, err := NewDualService(service)
+	if err != nil {
+		return nil, err
+	}
+	service.dual = dual
 	return service, nil
 }
+
+// Dual returns the two-candidate routing facade.
+func (s *Service) Dual() *DualService { return s.dual }
 
 func (s *Service) Close() error {
 	s.mu.Lock()

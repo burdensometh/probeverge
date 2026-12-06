@@ -31,6 +31,7 @@ binds message fragmentation to the resulting path generation.
 Usage:
   probeverge serve [flags]
   probeverge demo [flags]
+  probeverge dual [flags]
   probeverge sample-v1 [flags]
   probeverge replay [flags]
   probeverge bench [flags]
@@ -50,6 +51,8 @@ func main() {
 		err = serve(os.Args[2:])
 	case "demo":
 		err = demo(os.Args[2:])
+	case "dual":
+		err = dual(os.Args[2:])
 	case "sample-v1":
 		err = sampleV1(os.Args[2:])
 	case "replay":
