@@ -35,6 +35,7 @@ func (a API) Handler() (http.Handler, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", a.health)
 	mux.HandleFunc("GET /v1/status", a.status)
+	mux.HandleFunc("GET /v1/backoff", a.backoff)
 	mux.HandleFunc("GET /v1/routes", a.routes)
 	mux.HandleFunc("POST /v1/routes", a.registerRoute)
 	mux.HandleFunc("POST /v1/routes/transition", a.transitionRoute)
@@ -80,6 +81,11 @@ func (a API) status(w http.ResponseWriter, r *http.Request) {
 		code = http.StatusConflict
 	}
 	writeJSON(w, code, status)
+}
+
+func (a API) backoff(w http.ResponseWriter, _ *http.Request) {
+	paths := a.Service.BackoffStatuses()
+	writeJSON(w, http.StatusOK, map[string]any{"at": a.Service.now().UTC(), "paths": paths})
 }
 
 func (a API) routes(w http.ResponseWriter, _ *http.Request) {

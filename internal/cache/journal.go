@@ -18,6 +18,7 @@ const (
 	OpSeed       JournalOperation = "seed"
 	OpOutcome    JournalOperation = "outcome"
 	OpPublish    JournalOperation = "publish"
+	OpBackoff    JournalOperation = "backoff"
 	OpInvalidate JournalOperation = "invalidate"
 	OpPin        JournalOperation = "pin"
 	OpUnpin      JournalOperation = "unpin"
@@ -38,7 +39,7 @@ func (e JournalEntry) Validate() error {
 		return fmt.Errorf("unsupported journal entry version %d", e.Version)
 	}
 	switch e.Operation {
-	case OpSeed, OpOutcome, OpPublish, OpInvalidate, OpPin, OpUnpin:
+	case OpSeed, OpOutcome, OpPublish, OpBackoff, OpInvalidate, OpPin, OpUnpin:
 	default:
 		return fmt.Errorf("unknown journal operation %q", e.Operation)
 	}

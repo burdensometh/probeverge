@@ -37,6 +37,7 @@ type Config struct {
 	ReceiptMaxAge        time.Duration `json:"receipt_max_age"`
 	AttemptTimeout       time.Duration `json:"attempt_timeout"`
 	Strategy             Strategy      `json:"strategy"`
+	Backoff              BackoffPolicy `json:"backoff"`
 }
 
 func DefaultConfig() Config {
@@ -44,7 +45,7 @@ func DefaultConfig() Config {
 		ConservativeDatagram: 576, CeilingDatagram: 9000, LossRetries: 2,
 		MaximumAttempts: 32, EvidenceTTL: 10 * time.Minute,
 		ReceiptMaxAge: time.Minute, AttemptTimeout: 250 * time.Millisecond,
-		Strategy: DefaultStrategy(),
+		Strategy: DefaultStrategy(), Backoff: DefaultBackoffPolicy(),
 	}
 }
 
@@ -58,7 +59,10 @@ func (c Config) Validate() error {
 	if c.EvidenceTTL < 0 || c.ReceiptMaxAge <= 0 || c.AttemptTimeout <= 0 {
 		return errors.New("invalid evidence or timeout duration")
 	}
-	return c.Strategy.Validate()
+	if err := c.Strategy.Validate(); err != nil {
+		return err
+	}
+	return c.Backoff.Validate()
 }
 
 type Attempt struct {
@@ -78,17 +82,21 @@ type Attempt struct {
 type ResultStatus string
 
 const (
-	StatusProven   ResultStatus = "proven"
-	StatusFallback ResultStatus = "fallback"
-	StatusLimited  ResultStatus = "attempt_limit"
+	StatusProven    ResultStatus = "proven"
+	StatusFallback  ResultStatus = "fallback"
+	StatusLimited   ResultStatus = "attempt_limit"
+	StatusWaiting   ResultStatus = "backoff_wait"
+	StatusBlackhole ResultStatus = "blackhole"
 )
 
 type Proof struct {
 	Identity          pathspec.Identity `json:"identity"`
 	Status            ResultStatus      `json:"status"`
 	PublishedDatagram int               `json:"published_datagram"`
+	ConservativeSeed  int               `json:"conservative_seed,omitempty"`
 	ProvenSafe        int               `json:"proven_safe"`
 	ProvenTooBig      int               `json:"proven_too_big,omitempty"`
+	Backoff           *BackoffReport    `json:"backoff,omitempty"`
 	Attempts          []Attempt         `json:"attempts"`
 	StartedAt         time.Time         `json:"started_at"`
 	CompletedAt       time.Time         `json:"completed_at"`
@@ -102,14 +110,22 @@ func (p Proof) Validate() error {
 	if p.PublishedDatagram <= 0 || p.PublishedDatagram > p.ProvenSafe {
 		return errors.New("proof published value is outside proven safe range")
 	}
+	if p.ConservativeSeed > 0 && p.PublishedDatagram < p.ConservativeSeed {
+		return errors.New("proof published value is below the explicit conservative seed")
+	}
 	if p.ProvenTooBig > 0 && p.ProvenTooBig <= p.ProvenSafe {
 		return errors.New("proof bounds overlap")
 	}
 	if p.StartedAt.IsZero() || p.CompletedAt.Before(p.StartedAt) {
 		return errors.New("invalid proof times")
 	}
-	if len(p.Attempts) == 0 {
+	if len(p.Attempts) == 0 && p.Status != StatusWaiting {
 		return errors.New("proof must contain at least one attempt")
+	}
+	if p.Backoff != nil && p.Backoff.Stage == cache.BackoffStageBlackhole && p.Backoff.DegradedToSeed {
+		if p.ConservativeSeed <= 0 || p.PublishedDatagram != p.ConservativeSeed {
+			return errors.New("black-hole proof must publish exactly the conservative seed")
+		}
 	}
 	return nil
 }
@@ -142,6 +158,9 @@ func (e *Engine) Run(ctx context.Context, def pathspec.Definition, transport Tra
 	if err := e.prepare(); err != nil {
 		return Proof{}, err
 	}
+	// Normalize a local copy so concurrent Runs for unrelated paths never
+	// mutate the shared Engine configuration.
+	backoffPolicy := e.Config.Backoff.Normalize()
 	if err := def.Validate(); err != nil {
 		return Proof{}, err
 	}
@@ -152,6 +171,7 @@ func (e *Engine) Run(ctx context.Context, def pathspec.Definition, transport Tra
 		return Proof{}, fmt.Errorf("conservative datagram %d leaves no payload after overhead %d", e.Config.ConservativeDatagram, def.PacketOverhead())
 	}
 	identity := def.Identity()
+	startedAt := e.Now().UTC()
 	record, ok := e.Store.Get(identity)
 	if !ok {
 		var err error
@@ -159,16 +179,34 @@ func (e *Engine) Run(ctx context.Context, def pathspec.Definition, transport Tra
 		if err != nil {
 			return Proof{}, err
 		}
-	} else if !record.Active(e.Now().UTC()) {
+	} else if !record.Active(startedAt) {
 		return Proof{}, errors.New("existing evidence is expired or invalidated; seed a new generation")
+	}
+	previousBackoff := record.Backoff
+	// Backoff gate: while a scheduled retry is not yet due, send no probes and
+	// report the next allowed attempt time together with the stage reason.
+	if !previousBackoff.Due(startedAt) {
+		return e.waitingProof(identity, record, previousBackoff, startedAt)
 	}
 	bounds := Bounds{Safe: record.ProvenSafe, TooBig: record.ProvenTooBig, Ceiling: e.Config.CeilingDatagram, LastTried: 0}
 	if bounds.TooBig > bounds.Ceiling+1 {
 		bounds.TooBig = 0
 	}
-	proof := Proof{Identity: identity, StartedAt: e.Now().UTC()}
+	// A black-hole generation is re-probed from the explicit conservative
+	// floor instead of resuming the stale high-water interval: the path must
+	// prove reachability again before larger sizes are trusted.
+	recoveringFromBlackhole := previousBackoff.Stage == cache.BackoffStageBlackhole && previousBackoff.DegradedToSeed
+	if recoveringFromBlackhole {
+		bounds.Safe = record.ConservativeSeed
+		bounds.TooBig = 0
+	}
+	proof := Proof{Identity: identity, ConservativeSeed: record.ConservativeSeed, StartedAt: startedAt}
 	baseAttempt := record.LastAttempt
-	var fallbackReason string
+	var (
+		untrustedReason string
+		lossBudgetBreak bool
+		trustedReceipts int
+	)
 	for len(proof.Attempts) < e.Config.MaximumAttempts {
 		next, phase, err := e.Config.Strategy.Next(bounds)
 		if err != nil {
@@ -189,7 +227,8 @@ func (e *Engine) Run(ctx context.Context, def pathspec.Definition, transport Tra
 		cancel()
 		attempt := Attempt{Number: attemptNo, Nonce: nonce, DatagramSize: next, Phase: phase, Elapsed: result.Elapsed, BoundsBefore: before}
 		evidence := cache.Evidence{Attempt: attemptNo, Nonce: nonce, DatagramSize: next, At: e.Now().UTC()}
-		if exchangeErr != nil {
+		switch {
+		case exchangeErr != nil:
 			if errors.Is(exchangeErr, context.DeadlineExceeded) || errors.Is(exchangeErr, context.Canceled) {
 				attempt.Outcome = cache.OutcomeDrop
 				attempt.Detail = "no receipt before attempt deadline"
@@ -197,14 +236,14 @@ func (e *Engine) Run(ctx context.Context, def pathspec.Definition, transport Tra
 				evidence.Detail = attempt.Detail
 				bounds.DropStreak++
 				if bounds.DropStreak > e.Config.LossRetries {
-					fallbackReason = fmt.Sprintf("loss budget exceeded at datagram %d", next)
+					lossBudgetBreak = true
 				}
 			} else {
 				return Proof{}, exchangeErr
 			}
-		} else if result.Receipt == nil {
+		case result.Receipt == nil:
 			return Proof{}, errors.New("transport returned neither error nor receipt")
-		} else {
+		default:
 			receipt := *result.Receipt
 			verifyErr := e.Keys.Verify(receipt, verify.VerifyOptions{
 				Now: e.Now().UTC(), MaxAge: e.Config.ReceiptMaxAge,
@@ -216,7 +255,7 @@ func (e *Engine) Run(ctx context.Context, def pathspec.Definition, transport Tra
 				attempt.Detail = verifyErr.Error()
 				evidence.Kind = cache.OutcomeUntrusted
 				evidence.Detail = verifyErr.Error()
-				fallbackReason = "router returned an untrusted receipt"
+				untrustedReason = "router returned an untrusted receipt"
 			} else {
 				evidence.ReceiptSeq = receipt.Claims.Sequence
 				attempt.ReceiptSeq = receipt.Claims.Sequence
@@ -226,6 +265,7 @@ func (e *Engine) Run(ctx context.Context, def pathspec.Definition, transport Tra
 					evidence.Kind = cache.OutcomeAck
 					bounds.Safe = next
 					bounds.DropStreak = 0
+					trustedReceipts++
 				case verify.ReceiptTooBig:
 					attempt.Outcome = cache.OutcomeTooBig
 					attempt.ObservedMax = receipt.Claims.ObservedMax
@@ -239,48 +279,119 @@ func (e *Engine) Run(ctx context.Context, def pathspec.Definition, transport Tra
 						bounds.TooBig = upper
 					}
 					bounds.DropStreak = 0
+					trustedReceipts++
 				default:
 					attempt.Outcome = cache.OutcomeUntrusted
 					evidence.Kind = cache.OutcomeUntrusted
 					attempt.Detail = "router rejected probe"
 					evidence.Detail = attempt.Detail
-					fallbackReason = attempt.Detail
+					untrustedReason = attempt.Detail
 				}
 			}
 		}
 		bounds.LastTried = next
 		attempt.BoundsAfter = bounds
-		var storeErr error
-		record, storeErr = e.Store.RecordOutcome(identity, evidence)
-		if storeErr != nil {
-			return Proof{}, storeErr
+		record, err = e.Store.RecordOutcome(identity, evidence)
+		if err != nil {
+			return Proof{}, err
 		}
 		proof.Attempts = append(proof.Attempts, attempt)
-		if fallbackReason != "" {
+		if lossBudgetBreak || untrustedReason != "" {
 			break
 		}
 	}
 	if len(proof.Attempts) == 0 {
 		return Proof{}, errors.New("probe had no work because existing bounds were already converged")
 	}
+
+	settledAt := e.Now().UTC()
 	status := StatusProven
-	if fallbackReason != "" {
+	fallbackReason := ""
+	settleBackoff := cache.HealthyBackoff()
+	published := bounds.Safe
+
+	switch {
+	case untrustedReason != "":
+		// An untrusted receipt is a security ambiguity, not packet loss: it
+		// never drives the loss stage machine. A trusted receipt earlier in
+		// the same round already restored the path, so clear the schedule.
 		status = StatusFallback
-	} else if len(proof.Attempts) >= e.Config.MaximumAttempts && !bounds.Converged() {
+		fallbackReason = untrustedReason
+		if trustedReceipts > 0 {
+			settleBackoff = cache.HealthyBackoff()
+		} else {
+			settleBackoff = previousBackoff
+		}
+		published = bounds.Safe
+	case lossBudgetBreak:
+		settleBackoff = backoffPolicy.AdvanceLoss(previousBackoff, settledAt, bounds.DropStreak)
+		switch settleBackoff.Stage {
+		case cache.BackoffStageBlackhole:
+			status = StatusBlackhole
+			// Explicit downgrade to the conservative seed; CommitProbeRound
+			// rejects any attempt to publish above the proven interval.
+			published = record.ConservativeSeed
+			fallbackReason = settleBackoff.Reason
+		default:
+			status = StatusFallback
+			// Brief loss: keep the proven safe value untouched.
+			published = bounds.Safe
+			fallbackReason = settleBackoff.Reason
+		}
+	case len(proof.Attempts) >= e.Config.MaximumAttempts && !bounds.Converged():
 		status = StatusLimited
 		fallbackReason = "maximum attempts reached"
+		if trustedReceipts == 0 {
+			settleBackoff = backoffPolicy.AdvanceLoss(previousBackoff, settledAt, bounds.DropStreak)
+			if settleBackoff.Stage == cache.BackoffStageBlackhole {
+				status = StatusBlackhole
+				published = record.ConservativeSeed
+				fallbackReason = settleBackoff.Reason
+			}
+		}
+	default:
+		// The round converged or completed its strategy step on trusted
+		// receipts: recover the normal stage and publish the new proven safe.
+		status = StatusProven
+		settleBackoff = cache.HealthyBackoff()
+		published = bounds.Safe
 	}
-	published := bounds.Safe
-	record, err := e.Store.Publish(identity, published, e.Config.EvidenceTTL)
+
+	committed, err := e.Store.CommitProbeRound(identity, published, e.Config.EvidenceTTL, settleBackoff)
 	if err != nil {
 		return Proof{}, err
 	}
+	report := NewBackoffReport(settleBackoff, settledAt, committed.ConservativeSeed, published)
 	proof.Status = status
-	proof.PublishedDatagram = record.PublishedDatagram
-	proof.ProvenSafe = record.ProvenSafe
-	proof.ProvenTooBig = record.ProvenTooBig
-	proof.CompletedAt = e.Now().UTC()
+	proof.PublishedDatagram = committed.PublishedDatagram
+	proof.ConservativeSeed = committed.ConservativeSeed
+	proof.ProvenSafe = committed.ProvenSafe
+	proof.ProvenTooBig = committed.ProvenTooBig
+	proof.Backoff = &report
+	proof.CompletedAt = settledAt
 	proof.FallbackReason = fallbackReason
+	if err := proof.Validate(); err != nil {
+		return Proof{}, err
+	}
+	return proof, nil
+}
+
+// waitingProof builds the no-traffic response returned when a per-path
+// backoff gate has not opened yet.
+func (e *Engine) waitingProof(identity pathspec.Identity, record cache.Record, state cache.Backoff, now time.Time) (Proof, error) {
+	report := NewBackoffReport(state, now, record.ConservativeSeed, record.PublishedDatagram)
+	proof := Proof{
+		Identity:          identity,
+		Status:            StatusWaiting,
+		PublishedDatagram: record.PublishedDatagram,
+		ConservativeSeed:  record.ConservativeSeed,
+		ProvenSafe:        record.ProvenSafe,
+		ProvenTooBig:      record.ProvenTooBig,
+		Backoff:           &report,
+		StartedAt:         now,
+		CompletedAt:       now,
+		FallbackReason:    state.Reason,
+	}
 	if err := proof.Validate(); err != nil {
 		return Proof{}, err
 	}

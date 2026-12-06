@@ -31,6 +31,8 @@ The server starts one default route unless `--auto-route=false` is supplied. Its
 | Method and path | Result |
 | --- | --- |
 | `GET /healthz` | process state and active route count |
+| `GET /v1/status` | process state, router observations and per-path loss-backoff stage with `next_attempt_at` and reason |
+| `GET /v1/backoff` | the same per-path backoff schedule as a standalone list |
 | `GET /v1/routes` | active definitions plus any current evidence |
 | `POST /v1/routes` | create an isolated loopback router from a path definition and optional failure plan |
 | `POST /v1/routes/transition` | increment a logical route generation and invalidate unreferenced old evidence |
@@ -67,6 +69,18 @@ Path identity includes family, route ID and logical source/target. A generation 
 
 Fragmentation subtracts the route family, transport and application header budgets from the published datagram. The receiver checks the same published budget, path digest and generation before accepting the payload. Coverage is an ordered set of non-overlapping half-open byte intervals. A message completes only when the union is exactly `[0,total)` and the assembled SHA-256 matches the declared message digest. Repeated identical frames are idempotent; a repeated offset with different bytes and any partial overlap are rejected without changing coverage.
 
+## Loss backoff stages
+
+An ordinary timeout is ambiguous and never advances a proof bound. Consecutive loss is now tracked **per path generation** as a persisted backoff stage (the `backoff` object inside each evidence record, journaled like every other transition), so the distinction between a brief outage and a persistent black hole survives across separate `POST /v1/probes` calls and restarts:
+
+- `healthy`: no unresolved loss episode; the normal expand/narrow strategy runs.
+- `transient` (brief loss): a probing round ended because its consecutive-drop budget (`loss_retries`) was exhausted. The last trusted proven-safe value stays **published unchanged**, and the next probe is deferred to `next_attempt_at` on an exponential ladder (`backoff.initial_delay`, `backoff.max_delay`, `backoff.delay_factor`). A `POST /v1/probes` arriving before that instant sends no packets and returns `status: "backoff_wait"` with the schedule and reason.
+- `blackhole` (persistent loss): the configured number of consecutive failed rounds (`backoff.blackhole_rounds`, default 2) is reached. The published datagram is lowered in one journaled transition to the record's **explicit conservative seed**; the historical `proven_safe` high-water mark is retained as history but is no longer the fragmentation budget. The stage keeps re-arming the capped exponential retry. The store rejects any black-hole commit that publishes above the conservative seed, and the proof audit flags a downgrade that is not exactly the seed — a degradation can never be recorded as an oversized proof.
+
+Recovery is driven by trusted receipts: a round that completes on verified `ack`/`too_big` receipts clears the stage to `healthy`, republishes the freshly proven safe value and resumes the normal strategy. A black-hole retry round starts its strategy interval at the conservative seed (the path must re-prove reachability before larger sizes are trusted); a single trusted receipt inside an otherwise loss-ended round clears the schedule as well. Untrusted receipts are a security ambiguity, not loss, and never advance the loss stage machine.
+
+`GET /v1/status` returns a `backoff` array (and `GET /v1/backoff` the same list) with `stage`, `loss_streak`, `round`, `next_attempt_at`, `wait_remaining`, `attempt_allowed`, `reason`, `conservative_seed`, `published_datagram`, `proven_safe` and `degraded_to_seed` for every active route generation. The probe proof itself carries the same `backoff` report, and `/v1/routes` exposes it through `evidence.backoff`. The demo configuration exercises one interleaved drop that is recovered inside its measurement round; deterministic multi-round drop plans (as in the native tests) exercise `transient` → gated wait → `blackhole` → trusted-receipt recovery.
+
 ## Evidence persistence and old material
 
 The optional `--journal` flag writes one JSON object per state transition, opens it with owner-only permissions and synchronizes each append before publishing the new in-memory record. Snapshots use an atomic temporary-file rename.
@@ -91,7 +105,7 @@ The deliberately small capacity creates more than sixty-five thousand frames and
 ## Repository map
 
 - `internal/path`: route identity, generation registry, loopback UDP router and deterministic action plans.
-- `internal/probe`: expansion/narrowing strategy, loss budget, bound transitions and per-path single-flight service.
+- `internal/probe`: expansion/narrowing strategy, loss budget, bound transitions, per-path transient/black-hole backoff stage machine and per-path single-flight service.
 - `internal/cache`: evidence invariants, durable journal, v1 migration, v2 snapshots and delivery leases.
 - `internal/fragment`: byte-range frame contract, binary encoding, budget calculation and splitter.
 - `internal/assembly`: interval index, bounded message state, duplicate/overlap behavior and cleanup.

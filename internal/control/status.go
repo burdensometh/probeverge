@@ -5,8 +5,31 @@ import (
 	"time"
 
 	"probeverge/internal/assembly"
+	"probeverge/internal/cache"
 	pathspec "probeverge/internal/path"
 )
+
+// PathBackoffStatus is the per-path-generation scheduling view required by
+// the status interface. It always reports the stage and, while a backoff gate
+// is armed, the exact next time a probe is allowed and the reason.
+type PathBackoffStatus struct {
+	Identity          pathspec.Identity  `json:"identity"`
+	Stage             cache.BackoffStage `json:"stage"`
+	BackoffActive     bool               `json:"backoff_active"`
+	LossStreak        int                `json:"loss_streak"`
+	Round             int                `json:"round"`
+	Delay             time.Duration      `json:"delay,omitempty"`
+	Since             time.Time          `json:"since,omitempty"`
+	LastLossAt        time.Time          `json:"last_loss_at,omitempty"`
+	NextAttemptAt     time.Time          `json:"next_attempt_at,omitempty"`
+	WaitRemaining     time.Duration      `json:"wait_remaining,omitempty"`
+	AttemptAllowed    bool               `json:"attempt_allowed"`
+	Reason            string             `json:"reason,omitempty"`
+	ConservativeSeed  int                `json:"conservative_seed"`
+	PublishedDatagram int                `json:"published_datagram"`
+	ProvenSafe        int                `json:"proven_safe"`
+	DegradedToSeed    bool               `json:"degraded_to_seed"`
+}
 
 type Status struct {
 	At          time.Time                `json:"at"`
@@ -14,6 +37,7 @@ type Status struct {
 	RouteCount  int                      `json:"route_count"`
 	ProbeEvents int                      `json:"probe_events"`
 	Routers     []pathspec.RouterSummary `json:"routers"`
+	Backoff     []PathBackoffStatus      `json:"backoff"`
 	Assembly    assembly.Stats           `json:"assembly"`
 	AuditErrors int                      `json:"audit_errors"`
 }
@@ -34,7 +58,7 @@ type StatusDelta struct {
 
 func (s *Service) Status(recentPerRoute, largestMessages int) Status {
 	report := s.Audit()
-	status := Status{At: s.now().UTC(), Healthy: report.Healthy, RouteCount: report.Routes, Assembly: s.assembly.Stats(largestMessages)}
+	status := Status{At: s.now().UTC(), Healthy: report.Healthy, RouteCount: report.Routes, Assembly: s.assembly.Stats(largestMessages), Backoff: s.BackoffStatuses()}
 	s.mu.RLock()
 	for _, router := range s.routers {
 		summary := router.Summary(recentPerRoute)
@@ -49,6 +73,43 @@ func (s *Service) Status(recentPerRoute, largestMessages int) Status {
 		}
 	}
 	return status
+}
+
+// BackoffStatuses returns the loss-backoff stage for every active route
+// generation, joined with its durable evidence record. Routes without
+// evidence yet report the healthy stage with no gate.
+func (s *Service) BackoffStatuses() []PathBackoffStatus {
+	now := s.now().UTC()
+	views := s.Routes()
+	out := make([]PathBackoffStatus, 0, len(views))
+	for _, view := range views {
+		identity := view.Definition.Identity()
+		st := PathBackoffStatus{Identity: identity, Stage: cache.BackoffStageHealthy, AttemptAllowed: true}
+		if view.Evidence != nil {
+			record := *view.Evidence
+			st.ConservativeSeed = record.ConservativeSeed
+			st.PublishedDatagram = record.PublishedDatagram
+			st.ProvenSafe = record.ProvenSafe
+			b := record.Backoff
+			if b.Stage != "" {
+				st.Stage = b.Stage
+			}
+			st.BackoffActive = b.Stage == cache.BackoffStageTransient || b.Stage == cache.BackoffStageBlackhole
+			st.LossStreak = b.LossStreak
+			st.Round = b.Round
+			st.Delay = b.Delay
+			st.Since = b.Since
+			st.LastLossAt = b.LastLossAt
+			st.NextAttemptAt = b.NextAttemptAt
+			st.Reason = b.Reason
+			st.DegradedToSeed = b.DegradedToSeed
+			st.AttemptAllowed = b.Due(now)
+			st.WaitRemaining = b.WaitRemaining(now)
+		}
+		out = append(out, st)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Identity.Canonical() < out[j].Identity.Canonical() })
+	return out
 }
 
 // CompareStatus reports monotonic activity between two observations. It does

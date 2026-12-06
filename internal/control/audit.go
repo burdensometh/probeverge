@@ -38,15 +38,19 @@ type AuditReport struct {
 }
 
 type PathAuditSummary struct {
-	Identity           pathspec.Identity `json:"identity"`
-	Active             bool              `json:"active"`
-	ProvenSafe         int               `json:"proven_safe,omitempty"`
-	ProvenTooBig       int               `json:"proven_too_big,omitempty"`
-	PublishedDatagram  int               `json:"published_datagram,omitempty"`
-	EvidenceEvents     int               `json:"evidence_events,omitempty"`
-	DeliveryReferences int               `json:"delivery_references,omitempty"`
-	Expired            bool              `json:"expired"`
-	InvalidReason      string            `json:"invalid_reason,omitempty"`
+	Identity           pathspec.Identity  `json:"identity"`
+	Active             bool               `json:"active"`
+	ProvenSafe         int                `json:"proven_safe,omitempty"`
+	ProvenTooBig       int                `json:"proven_too_big,omitempty"`
+	PublishedDatagram  int                `json:"published_datagram,omitempty"`
+	EvidenceEvents     int                `json:"evidence_events,omitempty"`
+	DeliveryReferences int                `json:"delivery_references,omitempty"`
+	BackoffStage       cache.BackoffStage `json:"backoff_stage,omitempty"`
+	NextAttemptAt      time.Time          `json:"next_attempt_at,omitempty"`
+	BackoffReason      string             `json:"backoff_reason,omitempty"`
+	DegradedToSeed     bool               `json:"degraded_to_seed,omitempty"`
+	Expired            bool               `json:"expired"`
+	InvalidReason      string             `json:"invalid_reason,omitempty"`
 }
 
 func (s *Service) Audit() AuditReport {
@@ -60,12 +64,17 @@ func (s *Service) Audit() AuditReport {
 		active[route.Definition.Identity().Canonical()] = route
 	}
 	for _, record := range records {
-		summary := PathAuditSummary{Identity: record.Identity, ProvenSafe: record.ProvenSafe, ProvenTooBig: record.ProvenTooBig, PublishedDatagram: record.PublishedDatagram, EvidenceEvents: len(record.Evidence), InvalidReason: record.InvalidReason, Active: record.Active(now), Expired: !record.ExpiresAt.IsZero() && !now.Before(record.ExpiresAt)}
+		summary := PathAuditSummary{Identity: record.Identity, ProvenSafe: record.ProvenSafe, ProvenTooBig: record.ProvenTooBig, PublishedDatagram: record.PublishedDatagram, EvidenceEvents: len(record.Evidence), InvalidReason: record.InvalidReason, Active: record.Active(now), Expired: !record.ExpiresAt.IsZero() && !now.Before(record.ExpiresAt), BackoffStage: record.Backoff.Stage, NextAttemptAt: record.Backoff.NextAttemptAt, BackoffReason: record.Backoff.Reason, DegradedToSeed: record.Backoff.DegradedToSeed}
 		for _, count := range record.DeliveryRefs {
 			summary.DeliveryReferences += int(count)
 		}
 		if err := record.Validate(); err != nil {
 			report.add(SeverityError, "invalid_evidence_record", record.Identity.Canonical(), err.Error())
+		}
+		if record.Backoff.Stage == cache.BackoffStageBlackhole {
+			report.add(SeverityWarning, "path_blackhole", record.Identity.Canonical(), record.Backoff.Reason)
+		} else if record.Backoff.Stage == cache.BackoffStageTransient {
+			report.add(SeverityInfo, "path_brief_loss_backoff", record.Identity.Canonical(), record.Backoff.Reason)
 		}
 		_, routeActive := active[record.Identity.Canonical()]
 		if routeActive && !summary.Active {

@@ -12,7 +12,13 @@
     "attempt_timeout": "250ms",
     "growth_numerator": 3,
     "growth_denominator": 2,
-    "minimum_step": 64
+    "minimum_step": 64,
+    "backoff": {
+      "blackhole_rounds": 2,
+      "initial_delay": "200ms",
+      "max_delay": "10s",
+      "delay_factor": 2
+    }
   },
   "assembly": {
     "max_messages": 128,

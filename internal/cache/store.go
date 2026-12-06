@@ -71,6 +71,7 @@ type Record struct {
 	LastAttempt       uint64            `json:"last_attempt"`
 	LastReceiptSeq    uint64            `json:"last_receipt_sequence"`
 	Evidence          []Evidence        `json:"evidence"`
+	Backoff           Backoff           `json:"backoff"`
 	DeliveryRefs      map[string]uint64 `json:"delivery_refs,omitempty"`
 }
 
@@ -95,6 +96,9 @@ func (r Record) Validate() error {
 	}
 	if r.UpdatedAt.IsZero() {
 		return errors.New("updated time is required")
+	}
+	if err := r.Backoff.Validate(); err != nil {
+		return fmt.Errorf("backoff: %w", err)
 	}
 	var attempt, sequence uint64
 	for i, event := range r.Evidence {
@@ -262,6 +266,60 @@ func (s *Store) Publish(identity pathspec.Identity, datagram int, ttl time.Durat
 		return Record{}, errors.New("ttl cannot be negative")
 	}
 	if err := s.journal.Append(JournalEntry{Version: 1, Operation: OpPublish, At: now, Record: &next}); err != nil {
+		return Record{}, err
+	}
+	s.records[key] = next
+	return next.Clone(), nil
+}
+
+// CommitProbeRound settles one finished probe round in a single journaled
+// transition: it publishes the round's datagram and records the per-path
+// backoff stage. The published value is always checked against the proven
+// interval, so a black-hole downgrade can only land on the explicit
+// conservative seed and can never publish a value above what trusted receipts
+// proved.
+func (s *Store) CommitProbeRound(identity pathspec.Identity, published int, ttl time.Duration, backoff Backoff) (Record, error) {
+	if err := backoff.Validate(); err != nil {
+		return Record{}, err
+	}
+	if published <= 0 {
+		return Record{}, errors.New("published datagram must be positive")
+	}
+	if ttl < 0 {
+		return Record{}, errors.New("ttl cannot be negative")
+	}
+	key := recordKey(identity)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	record, ok := s.records[key]
+	if !ok {
+		return Record{}, fmt.Errorf("unknown evidence record: %s", key)
+	}
+	if !record.InvalidatedAt.IsZero() {
+		return Record{}, fmt.Errorf("record invalidated: %s", record.InvalidReason)
+	}
+	if published < record.ConservativeSeed || published > record.ProvenSafe {
+		return Record{}, fmt.Errorf("cannot publish %d outside proven interval [%d,%d]", published, record.ConservativeSeed, record.ProvenSafe)
+	}
+	if record.ProvenTooBig > 0 && published >= record.ProvenTooBig {
+		return Record{}, fmt.Errorf("cannot publish %d at or above too-big bound %d", published, record.ProvenTooBig)
+	}
+	if backoff.Stage == BackoffStageBlackhole && backoff.DegradedToSeed && published != record.ConservativeSeed {
+		return Record{}, fmt.Errorf("black-hole downgrade must publish conservative seed %d, got %d", record.ConservativeSeed, published)
+	}
+	now := s.now().UTC()
+	next := record.Clone()
+	next.PublishedDatagram = published
+	next.PublishedAt = now
+	next.UpdatedAt = now
+	if ttl > 0 {
+		next.ExpiresAt = now.Add(ttl)
+	}
+	next.Backoff = backoff
+	if err := next.Validate(); err != nil {
+		return Record{}, fmt.Errorf("committed probe round would violate invariant: %w", err)
+	}
+	if err := s.journal.Append(JournalEntry{Version: 1, Operation: OpBackoff, At: now, Record: &next}); err != nil {
 		return Record{}, err
 	}
 	s.records[key] = next

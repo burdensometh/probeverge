@@ -23,8 +23,8 @@ type Bounds struct {
 }
 
 func (b Bounds) Validate() error {
-	if b.Safe <= 0 || b.Ceiling <= b.Safe {
-		return errors.New("bounds require positive safe value below ceiling")
+	if b.Safe <= 0 || b.Ceiling < b.Safe {
+		return errors.New("bounds require a positive safe value not above the ceiling")
 	}
 	if b.TooBig > 0 && (b.TooBig <= b.Safe || b.TooBig > b.Ceiling+1) {
 		return fmt.Errorf("too-big bound %d is outside (%d,%d]", b.TooBig, b.Safe, b.Ceiling+1)

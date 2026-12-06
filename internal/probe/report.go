@@ -106,14 +106,56 @@ func AuditProof(proof Proof) ProofAudit {
 		audit.ConvergenceWidth = proof.ProvenTooBig - proof.ProvenSafe
 	}
 	if proof.PublishedDatagram != proof.ProvenSafe {
-		add(0, "publication_not_max_safe", fmt.Sprintf("published=%d safe=%d", proof.PublishedDatagram, proof.ProvenSafe))
+		degradedToSeed := proof.Backoff != nil &&
+			proof.Backoff.Stage == cache.BackoffStageBlackhole &&
+			proof.Backoff.DegradedToSeed
+		switch {
+		case degradedToSeed:
+			if proof.ConservativeSeed <= 0 || proof.PublishedDatagram != proof.ConservativeSeed {
+				add(0, "degraded_publication", fmt.Sprintf("black-hole downgrade must publish exact conservative seed %d, published=%d", proof.ConservativeSeed, proof.PublishedDatagram))
+			}
+			if proof.PublishedDatagram > proof.ProvenSafe {
+				add(0, "downgrade_forged_proof", "degraded publication exceeds proven safe bound")
+			}
+		default:
+			add(0, "publication_not_max_safe", fmt.Sprintf("published=%d safe=%d", proof.PublishedDatagram, proof.ProvenSafe))
+		}
+	}
+	if proof.Backoff != nil {
+		if err := proof.Backoff.Validate(); err != nil {
+			add(0, "backoff_shape", err.Error())
+		}
+		if proof.Backoff.Stage == cache.BackoffStageBlackhole && proof.Backoff.DegradedToSeed && proof.PublishedDatagram != proof.ConservativeSeed {
+			add(0, "backoff_downgrade_mismatch", "blackhole stage is not reflected in the published value")
+		}
+		if proof.Backoff.Stage == cache.BackoffStageTransient && proof.PublishedDatagram < proof.ProvenSafe {
+			add(0, "transient_downgrade", "brief-loss stage must retain the proven safe published value")
+		}
 	}
 	if current != nil {
-		if current.Safe != proof.ProvenSafe {
-			add(0, "final_safe_mismatch", fmt.Sprintf("attempt=%d proof=%d", current.Safe, proof.ProvenSafe))
-		}
-		if current.TooBig != proof.ProvenTooBig {
-			add(0, "final_upper_mismatch", fmt.Sprintf("attempt=%d proof=%d", current.TooBig, proof.ProvenTooBig))
+		degradedRound := proof.Backoff != nil &&
+			proof.Backoff.Stage == cache.BackoffStageBlackhole &&
+			proof.Backoff.DegradedToSeed
+		if degradedRound {
+			lastAttempt := proof.Attempts[len(proof.Attempts)-1].Number
+			// A black-hole retry round intentionally re-probes from the
+			// conservative seed floor, so its terminal attempt interval need
+			// not equal the record's historical proven high-water mark. The
+			// round must never claim a safe bound below the seed or above the
+			// historical proof without a trusted receipt in this chain.
+			if proof.ConservativeSeed > 0 && current.Safe < proof.ConservativeSeed {
+				add(lastAttempt, "degraded_interval_below_seed", fmt.Sprintf("terminal safe=%d below conservative seed=%d", current.Safe, proof.ConservativeSeed))
+			}
+			if current.Safe > proof.ProvenSafe {
+				add(lastAttempt, "downgrade_forged_proof", fmt.Sprintf("recovery chain advanced safe=%d beyond historical proven=%d", current.Safe, proof.ProvenSafe))
+			}
+		} else {
+			if current.Safe != proof.ProvenSafe {
+				add(0, "final_safe_mismatch", fmt.Sprintf("attempt=%d proof=%d", current.Safe, proof.ProvenSafe))
+			}
+			if current.TooBig != proof.ProvenTooBig {
+				add(0, "final_upper_mismatch", fmt.Sprintf("attempt=%d proof=%d", current.TooBig, proof.ProvenTooBig))
+			}
 		}
 	}
 	sort.SliceStable(audit.Issues, func(i, j int) bool {

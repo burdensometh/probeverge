@@ -59,16 +59,24 @@ type ReceiptConfig struct {
 }
 
 type ProbeFileConfig struct {
-	ConservativeDatagram int      `json:"conservative_datagram"`
-	CeilingDatagram      int      `json:"ceiling_datagram"`
-	LossRetries          int      `json:"loss_retries"`
-	MaximumAttempts      int      `json:"maximum_attempts"`
-	EvidenceTTL          Duration `json:"evidence_ttl"`
-	ReceiptMaxAge        Duration `json:"receipt_max_age"`
-	AttemptTimeout       Duration `json:"attempt_timeout"`
-	GrowthNumerator      int      `json:"growth_numerator"`
-	GrowthDenominator    int      `json:"growth_denominator"`
-	MinimumStep          int      `json:"minimum_step"`
+	ConservativeDatagram int               `json:"conservative_datagram"`
+	CeilingDatagram      int               `json:"ceiling_datagram"`
+	LossRetries          int               `json:"loss_retries"`
+	MaximumAttempts      int               `json:"maximum_attempts"`
+	EvidenceTTL          Duration          `json:"evidence_ttl"`
+	ReceiptMaxAge        Duration          `json:"receipt_max_age"`
+	AttemptTimeout       Duration          `json:"attempt_timeout"`
+	GrowthNumerator      int               `json:"growth_numerator"`
+	GrowthDenominator    int               `json:"growth_denominator"`
+	MinimumStep          int               `json:"minimum_step"`
+	Backoff              BackoffFileConfig `json:"backoff"`
+}
+
+type BackoffFileConfig struct {
+	BlackholeRounds int      `json:"blackhole_rounds"`
+	InitialDelay    Duration `json:"initial_delay"`
+	MaxDelay        Duration `json:"max_delay"`
+	DelayFactor     int      `json:"delay_factor"`
 }
 
 type AssemblyFileConfig struct {
@@ -104,7 +112,7 @@ func DefaultFileConfig() FileConfig {
 		Version:  1,
 		HTTP:     HTTPConfig{Listen: "127.0.0.1:8088", RequestTimeout: Duration(10 * time.Second), MaxBodyBytes: 16 << 20},
 		Receipt:  ReceiptConfig{KeyID: "local-v1"},
-		Probe:    ProbeFileConfig{ConservativeDatagram: probeConfig.ConservativeDatagram, CeilingDatagram: probeConfig.CeilingDatagram, LossRetries: probeConfig.LossRetries, MaximumAttempts: probeConfig.MaximumAttempts, EvidenceTTL: Duration(probeConfig.EvidenceTTL), ReceiptMaxAge: Duration(probeConfig.ReceiptMaxAge), AttemptTimeout: Duration(probeConfig.AttemptTimeout), GrowthNumerator: probeConfig.Strategy.GrowthNumerator, GrowthDenominator: probeConfig.Strategy.GrowthDenominator, MinimumStep: probeConfig.Strategy.MinimumStep},
+		Probe:    ProbeFileConfig{ConservativeDatagram: probeConfig.ConservativeDatagram, CeilingDatagram: probeConfig.CeilingDatagram, LossRetries: probeConfig.LossRetries, MaximumAttempts: probeConfig.MaximumAttempts, EvidenceTTL: Duration(probeConfig.EvidenceTTL), ReceiptMaxAge: Duration(probeConfig.ReceiptMaxAge), AttemptTimeout: Duration(probeConfig.AttemptTimeout), GrowthNumerator: probeConfig.Strategy.GrowthNumerator, GrowthDenominator: probeConfig.Strategy.GrowthDenominator, MinimumStep: probeConfig.Strategy.MinimumStep, Backoff: BackoffFileConfig{BlackholeRounds: probeConfig.Backoff.BlackholeRounds, InitialDelay: Duration(probeConfig.Backoff.InitialDelay), MaxDelay: Duration(probeConfig.Backoff.MaxDelay), DelayFactor: probeConfig.Backoff.DelayFactor}},
 		Assembly: AssemblyFileConfig{MaxMessages: limits.MaxMessages, MaxBufferedBytes: limits.MaxBufferedBytes, MaxMessageBytes: limits.MaxMessageBytes, MaxFramesPerMsg: limits.MaxFramesPerMsg, IdleTimeout: Duration(limits.IdleTimeout), CompletedKeepTime: Duration(limits.CompletedKeepTime)},
 	}
 }
@@ -179,7 +187,7 @@ func (c FileConfig) Validate() error {
 }
 
 func (c FileConfig) ProbeConfig() probe.Config {
-	return probe.Config{ConservativeDatagram: c.Probe.ConservativeDatagram, CeilingDatagram: c.Probe.CeilingDatagram, LossRetries: c.Probe.LossRetries, MaximumAttempts: c.Probe.MaximumAttempts, EvidenceTTL: time.Duration(c.Probe.EvidenceTTL), ReceiptMaxAge: time.Duration(c.Probe.ReceiptMaxAge), AttemptTimeout: time.Duration(c.Probe.AttemptTimeout), Strategy: probe.Strategy{GrowthNumerator: c.Probe.GrowthNumerator, GrowthDenominator: c.Probe.GrowthDenominator, MinimumStep: c.Probe.MinimumStep}}
+	return probe.Config{ConservativeDatagram: c.Probe.ConservativeDatagram, CeilingDatagram: c.Probe.CeilingDatagram, LossRetries: c.Probe.LossRetries, MaximumAttempts: c.Probe.MaximumAttempts, EvidenceTTL: time.Duration(c.Probe.EvidenceTTL), ReceiptMaxAge: time.Duration(c.Probe.ReceiptMaxAge), AttemptTimeout: time.Duration(c.Probe.AttemptTimeout), Strategy: probe.Strategy{GrowthNumerator: c.Probe.GrowthNumerator, GrowthDenominator: c.Probe.GrowthDenominator, MinimumStep: c.Probe.MinimumStep}, Backoff: probe.BackoffPolicy{BlackholeRounds: c.Probe.Backoff.BlackholeRounds, InitialDelay: time.Duration(c.Probe.Backoff.InitialDelay), MaxDelay: time.Duration(c.Probe.Backoff.MaxDelay), DelayFactor: c.Probe.Backoff.DelayFactor}}
 }
 
 func (c FileConfig) AssemblyLimits() assembly.Limits {
