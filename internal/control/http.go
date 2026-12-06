@@ -45,6 +45,8 @@ func (a API) Handler() (http.Handler, error) {
 	mux.HandleFunc("GET /v1/assemblies/{id}", a.message)
 	mux.HandleFunc("POST /v1/assemblies/{id}/ack", a.acknowledge)
 	mux.HandleFunc("POST /v1/cleanup", a.cleanup)
+	mux.HandleFunc("POST /v1/recover", a.recover)
+	mux.HandleFunc("GET /v1/recovery", a.recovery)
 	mux.HandleFunc("GET /v1/snapshot", a.snapshot)
 	mux.HandleFunc("GET /v1/audit", a.audit)
 	return a.withMiddleware(mux), nil
@@ -202,6 +204,12 @@ func (a API) accept(w http.ResponseWriter, r *http.Request) {
 	if receipt.State == "rejected" {
 		status = http.StatusUnprocessableEntity
 	}
+	if receipt.State == "released" {
+		// The message was acknowledged and released (possibly after a
+		// restart); this is a deterministic idempotent answer, not a new
+		// acceptance and never allocates buffer.
+		status = http.StatusOK
+	}
 	writeJSON(w, status, receipt)
 }
 
@@ -229,6 +237,26 @@ func (a API) cleanup(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, result)
+}
+
+func (a API) recover(w http.ResponseWriter, _ *http.Request) {
+	report, err := a.Service.Recover()
+	if err != nil {
+		// Recovery cannot tie recovered intervals to their original evidence
+		// commit: fail closed and tell the operator exactly why.
+		writeProblem(w, http.StatusConflict, "recovery_blocked", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
+}
+
+func (a API) recovery(w http.ResponseWriter, _ *http.Request) {
+	report, err := a.Service.Recover()
+	if err != nil {
+		writeProblem(w, http.StatusConflict, "recovery_blocked", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
 }
 
 func (a API) snapshot(w http.ResponseWriter, _ *http.Request) {

@@ -128,10 +128,14 @@ func (r Record) Active(now time.Time) bool {
 func (r Record) Clone() Record {
 	r.Evidence = append([]Evidence(nil), r.Evidence...)
 	if r.DeliveryRefs != nil {
-		r.DeliveryRefs = make(map[string]uint64, len(r.DeliveryRefs))
+		// Range over the original map via a local target: reassigning
+		// r.DeliveryRefs before the loop would make the range expression see
+		// the freshly allocated empty map and drop every reference.
+		refs := make(map[string]uint64, len(r.DeliveryRefs))
 		for id, count := range r.DeliveryRefs {
-			r.DeliveryRefs[id] = count
+			refs[id] = count
 		}
+		r.DeliveryRefs = refs
 	}
 	return r
 }

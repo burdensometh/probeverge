@@ -81,7 +81,8 @@ type AssemblyFileConfig struct {
 }
 
 type JournalConfig struct {
-	Path string `json:"path,omitempty"`
+	Path         string `json:"path,omitempty"`
+	AssemblyPath string `json:"assembly_path,omitempty"`
 }
 
 type RouteConfig struct {
@@ -209,7 +210,16 @@ func (c FileConfig) Start(now func() time.Time) (*Service, []RouteView, error) {
 	if c.Receipt.KeyHex != "" {
 		key, _ = hex.DecodeString(c.Receipt.KeyHex)
 	}
-	service, err := NewService(Options{Now: now, Journal: journal, ReceiptKeyID: c.Receipt.KeyID, ReceiptKey: key, ProbeConfig: c.ProbeConfig(), Limits: c.AssemblyLimits()})
+	service, err := NewService(Options{
+		Now:                 now,
+		Journal:             journal,
+		EvidenceJournalPath: c.Journal.Path,
+		AssemblyJournalPath: c.Journal.AssemblyPath,
+		ReceiptKeyID:        c.Receipt.KeyID,
+		ReceiptKey:          key,
+		ProbeConfig:         c.ProbeConfig(),
+		Limits:              c.AssemblyLimits(),
+	})
 	if err != nil {
 		return nil, nil, err
 	}

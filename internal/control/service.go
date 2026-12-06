@@ -48,11 +48,28 @@ type Service struct {
 	assembly   *assembly.Manager
 	routers    map[string]*pathspec.LoopbackRouter
 	transports map[string]pathspec.UDPTransport
+
+	evidenceJournalPath string
+	assemblyJournalPath string
+	commitIndex         *cache.CommitIndex
+	recoveryDone        bool
+	recoveryReport      RecoveryReport
 }
 
 type Options struct {
-	Now          func() time.Time
-	Journal      cache.Journal
+	Now     func() time.Time
+	Journal cache.Journal
+	// EvidenceJournalPath is the file backing Journal (when Journal is a
+	// FileJournal). On startup the service replays its exact commits so
+	// recovered assembly intervals can be bound to the original evidence
+	// commit.
+	EvidenceJournalPath string
+	// AssemblyJournalPath enables the durable receiver event log and restart
+	// recovery.
+	AssemblyJournalPath string
+	// CommitIndex optionally injects the commit index; otherwise one is
+	// created and the Journal is wrapped with a TrackingJournal.
+	CommitIndex  *cache.CommitIndex
 	ReceiptKeyID string
 	ReceiptKey   []byte
 	ProbeConfig  probe.Config
@@ -86,7 +103,12 @@ func NewService(options Options) (*Service, error) {
 	if err := options.Limits.Validate(); err != nil {
 		return nil, err
 	}
-	store := cache.NewStore(options.Now, options.Journal)
+	commitIndex := options.CommitIndex
+	if commitIndex == nil {
+		commitIndex = cache.NewCommitIndex()
+	}
+	journal := cache.NewTrackingJournal(options.Journal, commitIndex)
+	store := cache.NewStore(options.Now, journal)
 	engine := &probe.Engine{Config: options.ProbeConfig, Store: store, Keys: keys, Now: options.Now}
 	probes, err := probe.NewService(engine)
 	if err != nil {
@@ -95,13 +117,35 @@ func NewService(options Options) (*Service, error) {
 	service := &Service{
 		now: options.Now, registry: pathspec.NewRegistry(options.Now), store: store,
 		keys: keys, engine: engine, probes: probes, routers: make(map[string]*pathspec.LoopbackRouter),
-		transports: make(map[string]pathspec.UDPTransport),
+		transports:          make(map[string]pathspec.UDPTransport),
+		evidenceJournalPath: options.EvidenceJournalPath,
+		assemblyJournalPath: options.AssemblyJournalPath,
+		commitIndex:         commitIndex,
 	}
-	manager, err := assembly.NewManager(options.Limits, service.fragmentPolicy, store, options.Now)
+	managerOptions := []assembly.Option{
+		assembly.WithCommitResolver(&serviceCommitResolver{index: commitIndex}),
+		assembly.WithCommitBinder(service.bindEvidenceCommit),
+	}
+	if options.AssemblyJournalPath != "" {
+		durableLog, err := assembly.NewFileDurableLog(options.AssemblyJournalPath)
+		if err != nil {
+			return nil, err
+		}
+		managerOptions = append(managerOptions, assembly.WithDurableLog(durableLog))
+	}
+	manager, err := assembly.NewManagerWithOptions(options.Limits, service.fragmentPolicy, store, options.Now, managerOptions...)
 	if err != nil {
 		return nil, err
 	}
 	service.assembly = manager
+	// A configured durable state directory means this process is a receiver
+	// restart (or the first start with persistence). Replay and verify before
+	// serving; a missing original evidence commit blocks construction.
+	if options.AssemblyJournalPath != "" || options.EvidenceJournalPath != "" {
+		if _, err := service.Recover(); err != nil {
+			return nil, err
+		}
+	}
 	return service, nil
 }
 

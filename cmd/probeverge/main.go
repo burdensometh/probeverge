@@ -30,11 +30,18 @@ binds message fragmentation to the resulting path generation.
 
 Usage:
   probeverge serve [flags]
+  probeverge recover [flags]
   probeverge demo [flags]
   probeverge sample-v1 [flags]
   probeverge replay [flags]
   probeverge bench [flags]
   probeverge validate-config [flags]
+
+Receiver recovery:
+  probeverge serve --state-dir ./var/state
+  writes evidence.journal and assembly.journal under the state directory and
+  replays unfinished messages on every restart. Recovery blocks with a clear
+  error when a recovered interval's original evidence commit is missing.
 
 No command sends traffic outside loopback.`
 
@@ -48,6 +55,8 @@ func main() {
 	switch os.Args[1] {
 	case "serve":
 		err = serve(os.Args[2:])
+	case "recover":
+		err = recoverCommand(os.Args[2:])
 	case "demo":
 		err = demo(os.Args[2:])
 	case "sample-v1":
@@ -75,6 +84,8 @@ func serve(args []string) error {
 	configPath := flags.String("config", "", "optional strict JSON service configuration")
 	listen := flags.String("listen", "127.0.0.1:8088", "HTTP loopback listen address")
 	journalPath := flags.String("journal", "", "optional evidence journal path")
+	assemblyJournalPath := flags.String("assembly-journal", "", "optional durable assembly event log path (enables restart recovery)")
+	stateDir := flags.String("state-dir", "", "directory holding evidence.journal and assembly.journal when explicit paths are omitted")
 	autoRoute := flags.Bool("auto-route", true, "register a demo loopback route at startup")
 	maxDatagram := flags.Int("route-max", 1437, "demo route maximum datagram")
 	if err := flags.Parse(args); err != nil {
@@ -93,17 +104,27 @@ func serve(args []string) error {
 		log.Printf("loaded %d configured loopback route(s)", len(routes))
 		return runHTTP(service, config.HTTP.Listen, time.Duration(config.HTTP.RequestTimeout), config.HTTP.MaxBodyBytes)
 	}
+	evidencePath, assemblyPath, err := resolveStatePaths(*stateDir, *journalPath, *assemblyJournalPath)
+	if err != nil {
+		return err
+	}
 	var journal cache.Journal = cache.NopJournal{}
-	if *journalPath != "" {
-		fileJournal, err := cache.NewFileJournal(*journalPath, 0o600)
+	if evidencePath != "" {
+		fileJournal, err := cache.NewFileJournal(evidencePath, 0o600)
 		if err != nil {
 			return err
 		}
 		journal = fileJournal
 	}
-	service, err := control.NewService(control.Options{Journal: journal})
+	service, err := control.NewService(control.Options{
+		Journal:             journal,
+		EvidenceJournalPath: evidencePath,
+		AssemblyJournalPath: assemblyPath,
+	})
 	if err != nil {
-		return err
+		// A blocked recovery (missing original evidence commit) fails the
+		// process explicitly instead of starting with an empty receiver.
+		return fmt.Errorf("receiver recovery failed: %w", err)
 	}
 	defer service.Close()
 	if *autoRoute {
@@ -112,6 +133,67 @@ func serve(args []string) error {
 		}
 	}
 	return runHTTP(service, *listen, 10*time.Second, 16<<20)
+}
+
+// resolveStatePaths applies --state-dir defaults. Explicit --journal and
+// --assembly-journal win over the derived state-directory locations.
+func resolveStatePaths(stateDir, journalPath, assemblyPath string) (evidencePath, assemblyLogPath string, err error) {
+	evidencePath = journalPath
+	assemblyLogPath = assemblyPath
+	if stateDir == "" {
+		return evidencePath, assemblyLogPath, nil
+	}
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		return "", "", fmt.Errorf("create state directory: %w", err)
+	}
+	if evidencePath == "" {
+		evidencePath = filepath.Join(stateDir, "evidence.journal")
+	}
+	if assemblyLogPath == "" {
+		assemblyLogPath = filepath.Join(stateDir, "assembly.journal")
+	}
+	return evidencePath, assemblyLogPath, nil
+}
+
+// recoverCommand verifies and replays durable receiver state without serving
+// HTTP. It exits non-zero (via main's error logging) when recovery is blocked.
+func recoverCommand(args []string) error {
+	flags := flag.NewFlagSet("recover", flag.ContinueOnError)
+	journalPath := flags.String("journal", "", "evidence journal path")
+	assemblyJournalPath := flags.String("assembly-journal", "", "assembly event log path")
+	stateDir := flags.String("state-dir", "", "state directory containing evidence.journal and assembly.journal")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	evidencePath, assemblyPath, err := resolveStatePaths(*stateDir, *journalPath, *assemblyJournalPath)
+	if err != nil {
+		return err
+	}
+	if assemblyPath == "" {
+		return errors.New("recover requires --assembly-journal or --state-dir")
+	}
+	var journal cache.Journal = cache.NopJournal{}
+	if evidencePath != "" {
+		fileJournal, err := cache.NewFileJournal(evidencePath, 0o600)
+		if err != nil {
+			return err
+		}
+		journal = fileJournal
+	}
+	service, err := control.NewService(control.Options{
+		Journal:             journal,
+		EvidenceJournalPath: evidencePath,
+		AssemblyJournalPath: assemblyPath,
+	})
+	if err != nil {
+		return fmt.Errorf("recovery blocked: %w", err)
+	}
+	defer service.Close()
+	report, err := service.Recover()
+	if err != nil {
+		return fmt.Errorf("recovery blocked: %w", err)
+	}
+	return writePretty(os.Stdout, report)
 }
 
 func runHTTP(service *control.Service, listen string, requestTimeout time.Duration, maxBodyBytes int64) error {
