@@ -20,7 +20,8 @@
     "max_message_bytes": 16777216,
     "max_frames_per_message": 65536,
     "idle_timeout": "2m",
-    "completed_keep_time": "10m"
+    "completed_keep_time": "10m",
+    "revoked_keep_time": "10m"
   },
   "journal": {},
   "routes": [

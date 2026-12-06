@@ -128,10 +128,15 @@ func (r Record) Active(now time.Time) bool {
 func (r Record) Clone() Record {
 	r.Evidence = append([]Evidence(nil), r.Evidence...)
 	if r.DeliveryRefs != nil {
-		r.DeliveryRefs = make(map[string]uint64, len(r.DeliveryRefs))
-		for id, count := range r.DeliveryRefs {
-			r.DeliveryRefs[id] = count
+		// Copy from the original map before replacing the field; ranging over
+		// r.DeliveryRefs after assigning a fresh map would iterate the empty
+		// replacement and silently drop every delivery reference.
+		refs := r.DeliveryRefs
+		copied := make(map[string]uint64, len(refs))
+		for id, count := range refs {
+			copied[id] = count
 		}
+		r.DeliveryRefs = copied
 	}
 	return r
 }

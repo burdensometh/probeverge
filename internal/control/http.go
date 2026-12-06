@@ -1,6 +1,7 @@
 package control
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -8,10 +9,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
+	"probeverge/internal/assembly"
 	"probeverge/internal/fragment"
 	pathspec "probeverge/internal/path"
 )
@@ -42,8 +45,19 @@ func (a API) Handler() (http.Handler, error) {
 	mux.HandleFunc("POST /v1/fragments", a.split)
 	mux.HandleFunc("POST /v1/deliveries", a.deliver)
 	mux.HandleFunc("POST /v1/assemblies/accept", a.accept)
+	mux.HandleFunc("GET /v1/assemblies", a.listAssemblies)
+	mux.HandleFunc("GET /v1/assemblies/delivered", a.deliveredAssemblies)
+	mux.HandleFunc("GET /v1/assemblies/revoked", a.revokedAssemblies)
 	mux.HandleFunc("GET /v1/assemblies/{id}", a.message)
+	mux.HandleFunc("GET /v1/assemblies/{id}/revocation", a.revocationView)
+	mux.HandleFunc("POST /v1/assemblies/{id}/revocation", a.revokeAssembly)
+	mux.HandleFunc("POST /v1/assemblies/{id}/revoke", a.revokeAssembly)
+	mux.HandleFunc("POST /v1/assemblies/{id}/cancel", a.revokeAssembly)
+	mux.HandleFunc("POST /v1/assemblies/{id}/abort", a.revokeAssembly)
+	mux.HandleFunc("POST /v1/assemblies/revoke", a.createRevocation)
 	mux.HandleFunc("POST /v1/assemblies/{id}/ack", a.acknowledge)
+	mux.HandleFunc("GET /v1/revocations", a.revokedAssemblies)
+	mux.HandleFunc("POST /v1/revocations", a.createRevocation)
 	mux.HandleFunc("POST /v1/cleanup", a.cleanup)
 	mux.HandleFunc("GET /v1/snapshot", a.snapshot)
 	mux.HandleFunc("GET /v1/audit", a.audit)
@@ -196,11 +210,16 @@ func (a API) accept(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	status := http.StatusAccepted
-	if receipt.State == "complete" {
+	if receipt.State == assembly.StateComplete {
 		status = http.StatusOK
 	}
-	if receipt.State == "rejected" {
+	if receipt.State == assembly.StateRejected {
 		status = http.StatusUnprocessableEntity
+	}
+	if receipt.State == assembly.StateRevoked {
+		// The message is a permanent terminal tombstone; a retried fragment is
+		// a conflict against that verdict, never a new acceptance.
+		status = http.StatusConflict
 	}
 	writeJSON(w, status, receipt)
 }
@@ -220,6 +239,202 @@ func (a API) acknowledge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"acknowledged": r.PathValue("id")})
+}
+
+// revokeRequestJSON accepts the canonical reason field plus the common
+// cancellation/alias spellings so clients and replayed callers can use either
+// vocabulary. Unknown fields are tolerated here because this endpoint models
+// a terminal action whose body may come from different upper layers.
+type revokeRequestJSON struct {
+	MessageID          string             `json:"message_id"`
+	ID                 string             `json:"id"`
+	Reason             string             `json:"reason"`
+	RevokeReason       string             `json:"revoke_reason"`
+	RevocationReason   string             `json:"revocation_reason"`
+	CancelReason       string             `json:"cancel_reason"`
+	CancellationReason string             `json:"cancellation_reason"`
+	Cause              string             `json:"cause"`
+	Detail             string             `json:"detail"`
+	ReasonDetail       string             `json:"reason_detail"`
+	Note               string             `json:"note"`
+	RevokedBy          string             `json:"revoked_by"`
+	CancelledBy        string             `json:"cancelled_by"`
+	Operator           string             `json:"operator"`
+	Identity           *pathspec.Identity `json:"identity"`
+	Generation         uint64             `json:"generation"`
+	MessageDigest      string             `json:"message_digest"`
+	Digest             string             `json:"digest"`
+	Budget             int                `json:"published_budget"`
+}
+
+func (b revokeRequestJSON) normalized() RevokeRequest {
+	reason := firstNonEmptyJSONString(b.Reason, b.RevokeReason, b.RevocationReason, b.CancelReason, b.CancellationReason, b.Cause)
+	detail := firstNonEmptyJSONString(b.Detail, b.ReasonDetail, b.Note)
+	by := firstNonEmptyJSONString(b.RevokedBy, b.CancelledBy, b.Operator)
+	digest := firstNonEmptyJSONString(b.MessageDigest, b.Digest)
+	return RevokeRequest{
+		Reason: reason, Detail: detail, RevokedBy: by, Identity: b.Identity,
+		Generation: b.Generation, MessageDigest: digest, Budget: b.Budget,
+	}
+}
+
+func firstNonEmptyJSONString(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+// decodeRevokeBody reads a revocation body, allowing an empty body (the
+// manager applies the standard upper-layer-cancelled reason) and ignoring
+// unknown alias fields.
+func (a API) decodeRevokeBody(w http.ResponseWriter, r *http.Request) (revokeRequestJSON, bool) {
+	reader := http.MaxBytesReader(w, r.Body, a.MaxBodyBytes)
+	defer reader.Close()
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		writeProblem(w, http.StatusBadRequest, "invalid_json", err)
+		return revokeRequestJSON{}, false
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return revokeRequestJSON{}, true
+	}
+	var body revokeRequestJSON
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if err := dec.Decode(&body); err != nil {
+		writeProblem(w, http.StatusBadRequest, "invalid_json", err)
+		return revokeRequestJSON{}, false
+	}
+	var trailing json.RawMessage
+	if err := dec.Decode(&trailing); err != io.EOF {
+		writeProblem(w, http.StatusBadRequest, "trailing_json", errors.New("request must contain one JSON value"))
+		return revokeRequestJSON{}, false
+	}
+	return body, true
+}
+
+// writeRevokeView writes the terminal view with its fields flattened at the
+// top level (so callers decoding a MessageView or a Receipt both work) and the
+// stable receipt code alongside them.
+func writeRevokeView(w http.ResponseWriter, view assembly.MessageView) {
+	raw, err := json.Marshal(view)
+	if err != nil {
+		writeProblem(w, http.StatusInternalServerError, "encode", err)
+		return
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		writeProblem(w, http.StatusInternalServerError, "encode", err)
+		return
+	}
+	payload["code"] = assembly.CodeMessageRevoked
+	payload["revoked"] = true
+	writeJSON(w, http.StatusOK, payload)
+}
+
+func (a API) revokeAssembly(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	body, ok := a.decodeRevokeBody(w, r)
+	if !ok {
+		return
+	}
+	view, err := a.Service.RevokeRequest(id, body.normalized())
+	if err != nil {
+		status := http.StatusConflict
+		if errors.Is(err, assembly.ErrMessageNotFound) {
+			status = http.StatusNotFound
+		}
+		writeProblem(w, status, "revoke", err)
+		return
+	}
+	writeRevokeView(w, view)
+}
+
+func (a API) createRevocation(w http.ResponseWriter, r *http.Request) {
+	body, ok := a.decodeRevokeBody(w, r)
+	if !ok {
+		return
+	}
+	id := firstNonEmptyJSONString(body.MessageID, body.ID)
+	if id == "" {
+		writeProblem(w, http.StatusBadRequest, "invalid_revocation", errors.New("message_id is required"))
+		return
+	}
+	view, err := a.Service.RevokeRequest(id, body.normalized())
+	if err != nil {
+		status := http.StatusConflict
+		if errors.Is(err, assembly.ErrMessageNotFound) {
+			status = http.StatusNotFound
+		}
+		writeProblem(w, status, "revoke", err)
+		return
+	}
+	writeRevokeView(w, view)
+}
+
+func (a API) revocationView(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	revocation, ok := a.Service.Revocation(id)
+	if !ok {
+		writeProblem(w, http.StatusNotFound, "not_found", errors.New("revocation not found"))
+		return
+	}
+	view, _, exists := a.Service.Message(id)
+	if !exists {
+		writeProblem(w, http.StatusNotFound, "not_found", errors.New("message not found"))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"revocation": revocation, "message": view})
+}
+
+func (a API) listAssemblies(w http.ResponseWriter, r *http.Request) {
+	query := assembly.MessageQuery{}
+	params := r.URL.Query()
+	if state := strings.TrimSpace(firstQueryValue(params, "state", "status")); state != "" {
+		query.State = assembly.State(strings.ToLower(state))
+	}
+	if outcome := strings.TrimSpace(params.Get("outcome")); outcome != "" {
+		switch assembly.Outcome(strings.ToLower(outcome)) {
+		case assembly.OutcomeDelivered:
+			query.Outcome = assembly.OutcomeDelivered
+		case assembly.OutcomeRevoked:
+			query.Outcome = assembly.OutcomeRevoked
+		case "complete":
+			query.Outcome = assembly.OutcomeDelivered
+		case "cancelled", "canceled":
+			query.Outcome = assembly.OutcomeRevoked
+		default:
+			writeProblem(w, http.StatusBadRequest, "invalid_outcome", errors.New("outcome must be delivered or revoked"))
+			return
+		}
+	}
+	if reason := strings.TrimSpace(params.Get("reason")); reason != "" {
+		query.Reason = reason
+	}
+	if rawLimit := strings.TrimSpace(params.Get("limit")); rawLimit != "" {
+		limit, err := strconv.Atoi(rawLimit)
+		if err != nil || limit < 0 {
+			writeProblem(w, http.StatusBadRequest, "invalid_limit", errors.New("limit must be a non-negative integer"))
+			return
+		}
+		query.Limit = limit
+	}
+	views := a.Service.ListAssemblies(query)
+	writeJSON(w, http.StatusOK, map[string]any{"messages": views, "count": len(views)})
+}
+
+func (a API) deliveredAssemblies(w http.ResponseWriter, _ *http.Request) {
+	views := a.Service.DeliveredMessages()
+	writeJSON(w, http.StatusOK, map[string]any{"outcome": string(assembly.OutcomeDelivered), "messages": views, "count": len(views)})
+}
+
+func (a API) revokedAssemblies(w http.ResponseWriter, _ *http.Request) {
+	views := a.Service.RevokedMessages()
+	// The duplicated array keys let clients written against either the
+	// "messages" or "revocations" collection name decode the same result.
+	writeJSON(w, http.StatusOK, map[string]any{"outcome": string(assembly.OutcomeRevoked), "messages": views, "revocations": views, "count": len(views)})
 }
 
 func (a API) cleanup(w http.ResponseWriter, _ *http.Request) {
@@ -279,4 +494,15 @@ func ParseIntQuery(r *http.Request, name string, fallback int) (int, error) {
 		return 0, fmt.Errorf("%s must be an integer", name)
 	}
 	return value, nil
+}
+
+// firstQueryValue returns the first non-empty query value among the given keys,
+// allowing callers to use either the canonical parameter name or an alias.
+func firstQueryValue(values url.Values, keys ...string) string {
+	for _, key := range keys {
+		if raw := strings.TrimSpace(values.Get(key)); raw != "" {
+			return raw
+		}
+	}
+	return ""
 }

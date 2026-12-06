@@ -78,6 +78,7 @@ type AssemblyFileConfig struct {
 	MaxFramesPerMsg   int      `json:"max_frames_per_message"`
 	IdleTimeout       Duration `json:"idle_timeout"`
 	CompletedKeepTime Duration `json:"completed_keep_time"`
+	RevokedKeepTime   Duration `json:"revoked_keep_time,omitempty"`
 }
 
 type JournalConfig struct {
@@ -105,7 +106,7 @@ func DefaultFileConfig() FileConfig {
 		HTTP:     HTTPConfig{Listen: "127.0.0.1:8088", RequestTimeout: Duration(10 * time.Second), MaxBodyBytes: 16 << 20},
 		Receipt:  ReceiptConfig{KeyID: "local-v1"},
 		Probe:    ProbeFileConfig{ConservativeDatagram: probeConfig.ConservativeDatagram, CeilingDatagram: probeConfig.CeilingDatagram, LossRetries: probeConfig.LossRetries, MaximumAttempts: probeConfig.MaximumAttempts, EvidenceTTL: Duration(probeConfig.EvidenceTTL), ReceiptMaxAge: Duration(probeConfig.ReceiptMaxAge), AttemptTimeout: Duration(probeConfig.AttemptTimeout), GrowthNumerator: probeConfig.Strategy.GrowthNumerator, GrowthDenominator: probeConfig.Strategy.GrowthDenominator, MinimumStep: probeConfig.Strategy.MinimumStep},
-		Assembly: AssemblyFileConfig{MaxMessages: limits.MaxMessages, MaxBufferedBytes: limits.MaxBufferedBytes, MaxMessageBytes: limits.MaxMessageBytes, MaxFramesPerMsg: limits.MaxFramesPerMsg, IdleTimeout: Duration(limits.IdleTimeout), CompletedKeepTime: Duration(limits.CompletedKeepTime)},
+		Assembly: AssemblyFileConfig{MaxMessages: limits.MaxMessages, MaxBufferedBytes: limits.MaxBufferedBytes, MaxMessageBytes: limits.MaxMessageBytes, MaxFramesPerMsg: limits.MaxFramesPerMsg, IdleTimeout: Duration(limits.IdleTimeout), CompletedKeepTime: Duration(limits.CompletedKeepTime), RevokedKeepTime: Duration(limits.RevokedKeepTime)},
 	}
 }
 
@@ -183,7 +184,7 @@ func (c FileConfig) ProbeConfig() probe.Config {
 }
 
 func (c FileConfig) AssemblyLimits() assembly.Limits {
-	return assembly.Limits{MaxMessages: c.Assembly.MaxMessages, MaxBufferedBytes: c.Assembly.MaxBufferedBytes, MaxMessageBytes: c.Assembly.MaxMessageBytes, MaxFramesPerMsg: c.Assembly.MaxFramesPerMsg, IdleTimeout: time.Duration(c.Assembly.IdleTimeout), CompletedKeepTime: time.Duration(c.Assembly.CompletedKeepTime)}
+	return assembly.Limits{MaxMessages: c.Assembly.MaxMessages, MaxBufferedBytes: c.Assembly.MaxBufferedBytes, MaxMessageBytes: c.Assembly.MaxMessageBytes, MaxFramesPerMsg: c.Assembly.MaxFramesPerMsg, IdleTimeout: time.Duration(c.Assembly.IdleTimeout), CompletedKeepTime: time.Duration(c.Assembly.CompletedKeepTime), RevokedKeepTime: time.Duration(c.Assembly.RevokedKeepTime)}
 }
 
 func (r RouteConfig) Definition(now time.Time) pathspec.Definition {

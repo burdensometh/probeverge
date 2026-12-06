@@ -38,9 +38,15 @@ The server starts one default route unless `--auto-route=false` is supplied. Its
 | `POST /v1/fragments` | split base64 bytes using current proof without delivering them |
 | `POST /v1/deliveries` | split and feed the frames through the production assembly path |
 | `POST /v1/assemblies/accept` | accept one frame and return coverage or a precise rejection |
+| `GET /v1/assemblies` | list views, with `?state=`, `?outcome=delivered\|revoked`, `?reason=` and `?limit=` filters |
+| `GET /v1/assemblies/delivered` | completed/delivered messages only, with delivery and lease status |
+| `GET /v1/assemblies/revoked` | terminal revocation tombstones only, each with its reason and original-evidence attribution |
 | `GET /v1/assemblies/{id}` | inspect coverage and retrieve completed bytes as base64 |
+| `GET /v1/assemblies/{id}/revocation` | the immutable revocation record (reason, time, path generation, digest, budget) |
+| `POST /v1/assemblies/{id}/revoke` | place a message in the irreversible `revoked` terminal state; body `{"reason":"...","detail":"..."}` (the `/cancel` and `/abort` routes and `cancel_reason`/`revoke_reason` aliases are accepted) |
+| `POST /v1/revocations` | collection-style revocation with `{"message_id":"...","reason":"..."}`; `GET /v1/revocations` lists tombstones |
 | `POST /v1/assemblies/{id}/ack` | release the completed message’s evidence lease |
-| `POST /v1/cleanup` | release idle incomplete or acknowledged completed state |
+| `POST /v1/cleanup` | release idle incomplete or aged completed/revoked state |
 | `GET /v1/snapshot` | export current evidence in version 2 format |
 
 For example, after starting the default service:
@@ -66,6 +72,18 @@ Path identity includes family, route ID and logical source/target. A generation 
 6. an active delivery lease prevents evidence invalidation.
 
 Fragmentation subtracts the route family, transport and application header budgets from the published datagram. The receiver checks the same published budget, path digest and generation before accepting the payload. Coverage is an ordered set of non-overlapping half-open byte intervals. A message completes only when the union is exactly `[0,total)` and the assembled SHA-256 matches the declared message digest. Repeated identical frames are idempotent; a repeated offset with different bytes and any partial overlap are rejected without changing coverage.
+
+### Revocation terminal state
+
+A message that the upper layer abandons after reassembly (a cancelled receive) gets an explicit `revoked` terminal state instead of looking like a normal acknowledgement. The revocation is attributed to the exact original evidence — path identity with generation, contract, total length, full-message digest and published budget — and records a non-empty machine-readable reason plus timestamp. The invariants are:
+
+1. `revoked` is terminal and idempotent: repeating the revocation returns the same verdict and preserves the first reason and timestamp; no operation (including `ack`) transitions a revoked message back to `complete`.
+2. Any later frame carrying the revoked message id — a network retry, a late fragment or a re-delivered split — receives the `revoked` receipt (`code: message_revoked`, HTTP `409`) before policy evaluation and never creates or re-declares the message.
+3. Delivered (`complete`) and revoked outcomes are queried through separate collections (`Manager.Delivered`/`Manager.Revoked`, `GET /v1/assemblies/delivered` and `/revoked`, or `?outcome=...`); revoked entries always carry their reason.
+4. Revocation does **not** release the path evidence lease. The pin on the generation record stays until the revoked tombstone ages past `revoked_keep_time` and `POST /v1/cleanup` purges the record and its lease together; only then is the old message evidence considered unused and route invalidation allowed.
+5. Assembly snapshots persist revoked tombstones; restoring them reinstalls the terminal verdict, and replaying their frames still yields `revoked`.
+
+The evidence store’s `Record.Clone` deep-copies `delivery_refs` so lease accounting visible through `Get`/`List`, the audit report and journal analysis matches the pins held by the assembly manager.
 
 ## Evidence persistence and old material
 
@@ -94,9 +112,9 @@ The deliberately small capacity creates more than sixty-five thousand frames and
 - `internal/probe`: expansion/narrowing strategy, loss budget, bound transitions and per-path single-flight service.
 - `internal/cache`: evidence invariants, durable journal, v1 migration, v2 snapshots and delivery leases.
 - `internal/fragment`: byte-range frame contract, binary encoding, budget calculation and splitter.
-- `internal/assembly`: interval index, bounded message state, duplicate/overlap behavior and cleanup.
+- `internal/assembly`: interval index, bounded message state, duplicate/overlap behavior, the attributed `revoked` terminal tombstone with separate delivered/revoked queries and lease-aware cleanup.
 - `internal/verify`: HMAC receipt binding, key rotation, fragment policy and final digest checks.
 - `internal/control`: product service and HTTP API connecting those responsibilities.
 - `cmd/probeverge`: process lifecycle and user commands.
 
-The native tests cover route changes, receipt tampering, ambiguous loss, explicit too-big convergence, journal failure atomicity, old-sample migration, fragmentation budgets, out-of-order assembly, corrupt/overlapping fragments, evidence leases, the service flow and HTTP request validation.
+The native tests cover route changes, receipt tampering, ambiguous loss, explicit too-big convergence, journal failure atomicity, old-sample migration, fragmentation budgets, out-of-order assembly, corrupt/overlapping fragments, evidence leases, revocation terminality (retry/duplicate/reopen immutability, separate outcome queries and lease release only after tombstone retention), the service flow and HTTP request validation.

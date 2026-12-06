@@ -6,19 +6,22 @@ import (
 )
 
 type Stats struct {
-	At               time.Time     `json:"at"`
-	Messages         int           `json:"messages"`
-	Collecting       int           `json:"collecting"`
-	Complete         int           `json:"complete"`
-	Rejected         int           `json:"rejected"`
-	BufferedBytes    int           `json:"buffered_bytes"`
-	CoveredBytes     int           `json:"covered_bytes"`
-	DeclaredBytes    int           `json:"declared_bytes"`
-	UniqueFrames     int           `json:"unique_frames"`
-	DuplicateFrames  int           `json:"duplicate_frames"`
-	EvidenceLeases   int           `json:"evidence_leases"`
-	OldestCollecting time.Duration `json:"oldest_collecting"`
-	LargestMessages  []SizeRank    `json:"largest_messages,omitempty"`
+	At               time.Time      `json:"at"`
+	Messages         int            `json:"messages"`
+	Collecting       int            `json:"collecting"`
+	Complete         int            `json:"complete"`
+	Delivered        int            `json:"delivered"`
+	Rejected         int            `json:"rejected"`
+	Revoked          int            `json:"revoked"`
+	RevokeReasons    map[string]int `json:"revoke_reasons,omitempty"`
+	BufferedBytes    int            `json:"buffered_bytes"`
+	CoveredBytes     int            `json:"covered_bytes"`
+	DeclaredBytes    int            `json:"declared_bytes"`
+	UniqueFrames     int            `json:"unique_frames"`
+	DuplicateFrames  int            `json:"duplicate_frames"`
+	EvidenceLeases   int            `json:"evidence_leases"`
+	OldestCollecting time.Duration  `json:"oldest_collecting"`
+	LargestMessages  []SizeRank     `json:"largest_messages,omitempty"`
 }
 
 type SizeRank struct {
@@ -36,7 +39,7 @@ func (m *Manager) Stats(top int) Stats {
 	now := m.now().UTC()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	stats := Stats{At: now, Messages: len(m.messages), BufferedBytes: m.bufferedBytes}
+	stats := Stats{At: now, Messages: len(m.messages), BufferedBytes: m.bufferedBytes, RevokeReasons: make(map[string]int)}
 	for id, state := range m.messages {
 		switch state.state {
 		case StateCollecting:
@@ -47,8 +50,14 @@ func (m *Manager) Stats(top int) Stats {
 			}
 		case StateComplete:
 			stats.Complete++
+			stats.Delivered++
 		case StateRejected:
 			stats.Rejected++
+		case StateRevoked:
+			stats.Revoked++
+			if state.revocation != nil {
+				stats.RevokeReasons[state.revocation.Reason]++
+			}
 		}
 		stats.CoveredBytes += state.intervals.Covered()
 		stats.DeclaredBytes += state.total

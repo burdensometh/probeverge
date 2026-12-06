@@ -23,10 +23,16 @@ type Limits struct {
 	MaxFramesPerMsg   int           `json:"max_frames_per_message"`
 	IdleTimeout       time.Duration `json:"idle_timeout"`
 	CompletedKeepTime time.Duration `json:"completed_keep_time"`
+	// RevokedKeepTime is how long a terminal revocation tombstone (with its
+	// original-evidence attribution and path lease) is retained. The lease is
+	// released only when the tombstone is purged after this window, so late
+	// retries keep receiving the revoked verdict instead of re-declaring the
+	// message.
+	RevokedKeepTime time.Duration `json:"revoked_keep_time"`
 }
 
 func DefaultLimits() Limits {
-	return Limits{MaxMessages: 128, MaxBufferedBytes: 64 << 20, MaxMessageBytes: 16 << 20, MaxFramesPerMsg: 65536, IdleTimeout: 2 * time.Minute, CompletedKeepTime: 10 * time.Minute}
+	return Limits{MaxMessages: 128, MaxBufferedBytes: 64 << 20, MaxMessageBytes: 16 << 20, MaxFramesPerMsg: 65536, IdleTimeout: 2 * time.Minute, CompletedKeepTime: 10 * time.Minute, RevokedKeepTime: 10 * time.Minute}
 }
 
 func (l Limits) Validate() error {
@@ -36,7 +42,7 @@ func (l Limits) Validate() error {
 	if l.MaxMessageBytes > l.MaxBufferedBytes {
 		return errors.New("single-message limit cannot exceed global buffer limit")
 	}
-	if l.IdleTimeout <= 0 || l.CompletedKeepTime < 0 {
+	if l.IdleTimeout <= 0 || l.CompletedKeepTime < 0 || l.RevokedKeepTime < 0 {
 		return errors.New("invalid assembly retention duration")
 	}
 	return nil
@@ -49,7 +55,22 @@ const (
 	StateComplete   State = "complete"
 	StateRejected   State = "rejected"
 	StateReleased   State = "released"
+	// StateRevoked is the immutable terminal verdict for a message the receiver
+	// abandoned (for example because the upper layer cancelled after
+	// reassembly). It is attributed to the message's original path evidence and
+	// can never transition back to complete.
+	StateRevoked State = "revoked"
+	// StateCanceled is a spelling alias for StateRevoked so callers using the
+	// cancellation vocabulary observe the same terminal state value.
+	StateCanceled  State = StateRevoked
+	StateCancelled State = StateRevoked
 )
+
+// ErrMessageNotFound is returned when a terminal action names an unknown id.
+var ErrMessageNotFound = errors.New("message not found")
+
+// Receipt codes returned for terminal revocation handling.
+const CodeMessageRevoked = "message_revoked"
 
 type Receipt struct {
 	MessageID     string     `json:"message_id"`
@@ -63,6 +84,16 @@ type Receipt struct {
 	Duplicate     bool       `json:"duplicate"`
 	CompletedAt   time.Time  `json:"completed_at,omitempty"`
 	MessageDigest string     `json:"message_digest,omitempty"`
+	// Revocation terminal attribution. Populated when State is StateRevoked so
+	// retries and duplicate requests carry the same reason as the verdict.
+	RevokeReason     string    `json:"revoke_reason,omitempty"`
+	RevocationReason string    `json:"revocation_reason,omitempty"`
+	Reason           string    `json:"reason,omitempty"`
+	RevokedAt        time.Time `json:"revoked_at,omitempty"`
+	// CancelReason is a spelling alias of RevokeReason for cancellation-style
+	// clients and HTTP consumers.
+	CancelReason string    `json:"cancel_reason,omitempty"`
+	CancelledAt  time.Time `json:"cancelled_at,omitempty"`
 }
 
 type MessageView struct {
@@ -81,6 +112,20 @@ type MessageView struct {
 	MessageDigest   string            `json:"message_digest"`
 	PublishedBudget int               `json:"published_budget"`
 	LeaseHeld       bool              `json:"lease_held"`
+	// Revocation outcome. The revoked fields are the canonical record; the
+	// cancel/cancelled and reason aliases are identical projections for
+	// callers using other vocabularies.
+	Revoked          bool      `json:"revoked"`
+	RevokeReason     string    `json:"revoke_reason,omitempty"`
+	RevocationReason string    `json:"revocation_reason,omitempty"`
+	Reason           string    `json:"reason,omitempty"`
+	RevokeDetail     string    `json:"revoke_detail,omitempty"`
+	RevokedBy        string    `json:"revoked_by,omitempty"`
+	RevokedAt        time.Time `json:"revoked_at,omitempty"`
+	CancelReason     string    `json:"cancel_reason,omitempty"`
+	CancelDetail     string    `json:"cancel_detail,omitempty"`
+	CancelledBy      string    `json:"cancelled_by,omitempty"`
+	CancelledAt      time.Time `json:"cancelled_at,omitempty"`
 }
 
 type messageState struct {
@@ -99,6 +144,7 @@ type messageState struct {
 	updatedAt       time.Time
 	completedAt     time.Time
 	leaseHeld       bool
+	revocation      *Revocation
 }
 
 type Manager struct {
@@ -121,12 +167,28 @@ func NewManager(limits Limits, policy func(pathspec.Identity, int) (fragment.Fra
 	if now == nil {
 		now = time.Now
 	}
+	if limits.RevokedKeepTime == 0 {
+		// When a caller configures only the completed retention, revoked
+		// tombstones inherit it; otherwise use the product default.
+		if limits.CompletedKeepTime > 0 {
+			limits.RevokedKeepTime = limits.CompletedKeepTime
+		} else {
+			limits.RevokedKeepTime = DefaultLimits().RevokedKeepTime
+		}
+	}
 	return &Manager{limits: limits, policy: policy, leaser: leaser, now: now, messages: make(map[string]*messageState)}, nil
 }
 
 func (m *Manager) Accept(frame fragment.Frame, identity pathspec.Identity) (Receipt, error) {
 	if err := frame.ValidateShape(); err != nil {
 		return Receipt{MessageID: frame.Header.MessageID, State: StateRejected, Code: "invalid_shape", Detail: err.Error()}, nil
+	}
+	// A revoked message is a terminal tombstone owned by this manager. Answer
+	// every later frame for its id with the revoked verdict before consulting
+	// the evidence policy: network retries must never re-declare the message,
+	// even after its path evidence became unavailable.
+	if receipt, ok := m.revokedTombstoneReceipt(frame); ok {
+		return receipt, nil
 	}
 	policy, err := m.policy(identity, frame.Header.PublishedBudget)
 	if err != nil {
@@ -157,6 +219,9 @@ func (m *Manager) Accept(frame fragment.Frame, identity pathspec.Identity) (Rece
 			state: StateCollecting, createdAt: now, updatedAt: now, leaseHeld: true,
 		}
 		m.messages[frame.Header.MessageID] = state
+	}
+	if state.state == StateRevoked {
+		return revokedReceiptLocked(frame.Header.MessageID, state, frame), nil
 	}
 	if state.state == StateComplete {
 		return Receipt{MessageID: frame.Header.MessageID, State: StateComplete, Code: "already_complete", Duplicate: true, CoveredBytes: state.total, TotalBytes: state.total, CompletedAt: state.completedAt, MessageDigest: state.digest}, nil
@@ -265,23 +330,45 @@ func (m *Manager) List() []MessageView {
 }
 
 func viewOf(id string, state *messageState) MessageView {
-	return MessageView{
+	view := MessageView{
 		MessageID: id, State: state.state, Identity: state.identity, Total: state.total,
 		Covered: state.intervals.Covered(), Missing: state.intervals.Missing(state.total),
 		FrameCount: state.count, UniqueFrames: len(state.pieces), Duplicates: state.duplicates,
 		CreatedAt: state.createdAt, UpdatedAt: state.updatedAt, CompletedAt: state.completedAt,
 		MessageDigest: state.digest, PublishedBudget: state.publishedBudget, LeaseHeld: state.leaseHeld,
 	}
+	if state.revocation != nil {
+		rev := state.revocation
+		view.Revoked = true
+		view.RevokeReason = rev.Reason
+		view.RevocationReason = rev.Reason
+		view.Reason = rev.Reason
+		view.RevokeDetail = rev.Detail
+		view.RevokedBy = rev.RevokedBy
+		view.RevokedAt = rev.RevokedAt
+		// Cancellation-spelling aliases keep JSON and Go callers on either
+		// vocabulary observing the same terminal attribution.
+		view.CancelReason = rev.Reason
+		view.CancelDetail = rev.Detail
+		view.CancelledBy = rev.RevokedBy
+		view.CancelledAt = rev.RevokedAt
+	}
+	return view
 }
 
 // Acknowledge releases the evidence lease only after a consumer has observed
 // the delivered bytes. The completed receipt remains queryable until cleanup.
+// A revoked message can never be acknowledged into success: the transition is
+// rejected and the revocation (and its lease) are left untouched.
 func (m *Manager) Acknowledge(messageID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	state, ok := m.messages[messageID]
 	if !ok {
-		return errors.New("message not found")
+		return fmt.Errorf("%w: %s", ErrMessageNotFound, messageID)
+	}
+	if state.state == StateRevoked {
+		return fmt.Errorf("message %s is revoked (%s), not delivered", messageID, state.revocation.Reason)
 	}
 	if state.state != StateComplete {
 		return fmt.Errorf("message is %s, not complete", state.state)
@@ -314,6 +401,20 @@ func (m *Manager) Cleanup() (CleanupResult, error) {
 		}
 		if state.state == StateComplete && !state.leaseHeld && now.Sub(state.completedAt) >= m.limits.CompletedKeepTime {
 			remove = true
+		}
+		// A revoked tombstone is retained (with its attribution and lease)
+		// until RevokedKeepTime elapses. Only then is the old message evidence
+		// considered unused: the record and its path lease are removed together,
+		// so no retained verdict still pins the evidence and no late retry can
+		// observe a stale lease.
+		if state.state == StateRevoked {
+			revokedAt := state.updatedAt
+			if state.revocation != nil {
+				revokedAt = state.revocation.RevokedAt
+			}
+			if now.Sub(revokedAt) >= m.limits.RevokedKeepTime {
+				remove = true
+			}
 		}
 		if !remove {
 			continue

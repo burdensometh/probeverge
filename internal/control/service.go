@@ -335,6 +335,79 @@ func (s *Service) Message(id string) (assembly.MessageView, []byte, bool) {
 
 func (s *Service) Acknowledge(id string) error { return s.assembly.Acknowledge(id) }
 
+// RevokeRequest is the service-level request to place a message in the
+// terminal revoked state. Attribution fields are optional guards against the
+// original path evidence; when supplied they must match the assembly record.
+type RevokeRequest struct {
+	Reason        string             `json:"reason"`
+	Detail        string             `json:"detail,omitempty"`
+	RevokedBy     string             `json:"revoked_by,omitempty"`
+	Identity      *pathspec.Identity `json:"identity,omitempty"`
+	Generation    uint64             `json:"generation,omitempty"`
+	MessageDigest string             `json:"message_digest,omitempty"`
+	Budget        int                `json:"published_budget,omitempty"`
+}
+
+// Revoke places messageID in the immutable revoked terminal state with the
+// given reason (defaulting to the standard upper-layer-cancelled cause). It is
+// idempotent and never releases the evidence lease itself; the lease is retired
+// with the retained tombstone by Cleanup.
+func (s *Service) Revoke(messageID string, reasons ...string) error {
+	if len(reasons) > 0 {
+		return s.assembly.Revoke(messageID, reasons[0])
+	}
+	return s.assembly.RevokeMessage(messageID)
+}
+
+// RevokeMessage is the zero-reason service alias for Revoke.
+func (s *Service) RevokeMessage(messageID string) error { return s.assembly.RevokeMessage(messageID) }
+
+// RevokeWithDetail records a revocation with an explanatory detail.
+func (s *Service) RevokeWithDetail(messageID, reason, detail string) error {
+	return s.assembly.RevokeWithDetail(messageID, reason, detail)
+}
+
+// RevokeRequest applies a full revocation request and returns the resulting
+// view with the separate delivered/revoked query fields populated.
+func (s *Service) RevokeRequest(messageID string, request RevokeRequest) (assembly.MessageView, error) {
+	return s.assembly.RevokeRequest(assembly.RevokeRequest{
+		MessageID:     messageID,
+		Reason:        request.Reason,
+		Detail:        request.Detail,
+		RevokedBy:     request.RevokedBy,
+		Identity:      request.Identity,
+		Generation:    request.Generation,
+		MessageDigest: request.MessageDigest,
+		Budget:        request.Budget,
+	})
+}
+
+// Cancel is the cancellation-vocabulary alias for Revoke; an optional reason
+// overrides the standard upper-layer-cancelled cause.
+func (s *Service) Cancel(messageID string, reasons ...string) error {
+	if len(reasons) > 0 {
+		return s.assembly.CancelWithReason(messageID, reasons[0])
+	}
+	return s.assembly.Cancel(messageID)
+}
+
+// DeliveredMessages returns verified-completed messages (the delivered
+// outcome), separate from RevokedMessages.
+func (s *Service) DeliveredMessages() []assembly.MessageView { return s.assembly.Delivered() }
+
+// RevokedMessages returns terminal revocation tombstones with their reasons.
+func (s *Service) RevokedMessages() []assembly.MessageView { return s.assembly.Revoked() }
+
+// ListAssemblies runs a separated outcome/state query over assembly views.
+func (s *Service) ListAssemblies(query assembly.MessageQuery) []assembly.MessageView {
+	return s.assembly.QueryMessages(query)
+}
+
+// Revocation returns the immutable revocation record for a message.
+func (s *Service) Revocation(messageID string) (assembly.Revocation, bool) {
+	return s.assembly.RevocationOf(messageID)
+}
+
 func (s *Service) Cleanup() (assembly.CleanupResult, error) { return s.assembly.Cleanup() }
 
 func (s *Service) Snapshot() cache.Snapshot { return s.store.Snapshot() }
