@@ -20,14 +20,18 @@ const (
 )
 
 type Evidence struct {
-	Attempt      uint64      `json:"attempt"`
-	Nonce        string      `json:"nonce"`
-	DatagramSize int         `json:"datagram_size"`
-	Kind         OutcomeKind `json:"kind"`
-	ObservedMax  int         `json:"observed_max,omitempty"`
-	ReceiptSeq   uint64      `json:"receipt_sequence,omitempty"`
-	At           time.Time   `json:"at"`
-	Detail       string      `json:"detail,omitempty"`
+	Attempt uint64 `json:"attempt"`
+	// OriginalAttempt records the attempt number of the original probe when
+	// this row settles a late receipt for a pending attempt whose own outcome
+	// arrived after later attempts had already advanced the watermark.
+	OriginalAttempt uint64      `json:"original_attempt,omitempty"`
+	Nonce           string      `json:"nonce"`
+	DatagramSize    int         `json:"datagram_size"`
+	Kind            OutcomeKind `json:"kind"`
+	ObservedMax     int         `json:"observed_max,omitempty"`
+	ReceiptSeq      uint64      `json:"receipt_sequence,omitempty"`
+	At              time.Time   `json:"at"`
+	Detail          string      `json:"detail,omitempty"`
 }
 
 func (e Evidence) Validate() error {

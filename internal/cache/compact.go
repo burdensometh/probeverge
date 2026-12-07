@@ -45,6 +45,9 @@ func AnalyzeJournal(reader io.Reader) (JournalStats, error) {
 		if entry.Evidence != nil {
 			stats.EvidenceOutcomes[entry.Evidence.Kind]++
 		}
+		if entry.Record == nil {
+			continue
+		}
 		key := recordKey(entry.Record.Identity)
 		latest[key] = entry.Record.Clone()
 		stats.LatestUpdatedAt[key] = entry.Record.UpdatedAt
@@ -149,6 +152,29 @@ func CompactJournalFile(path string, policy CompactionPolicy, now time.Time) (Co
 		kept = append(kept, record)
 	}
 	sort.Slice(kept, func(i, j int) bool { return kept[i].Identity.Canonical() < kept[j].Identity.Canonical() })
+
+	// Preserve governance state (per-entry budget ledgers and still-open
+	// pending attribution) so compaction cannot reset remaining budgets or
+	// drop late-receipt ownership. Terminal pending states need no carry-over.
+	gov := NewGovernance(func() time.Time { return now }, NopJournal{})
+	for _, entry := range entries {
+		if err := gov.ApplyEntry(entry); err != nil {
+			return CompactionResult{}, err
+		}
+	}
+	var governanceEntries []JournalEntry
+	for _, account := range gov.ListAccounts() {
+		acct := account
+		governanceEntries = append(governanceEntries, JournalEntry{Version: 1, Operation: OpBudgetUpsert, At: now.UTC(), Budget: &acct})
+	}
+	for _, pending := range gov.ListAllPending() {
+		if pending.State != PendingOpen {
+			continue
+		}
+		pendingCopy := pending
+		governanceEntries = append(governanceEntries, JournalEntry{Version: 1, Operation: OpPendingOpen, At: now.UTC(), Pending: &pendingCopy})
+	}
+
 	directory := filepath.Dir(path)
 	temp, err := os.CreateTemp(directory, ".probeverge-journal-compact-*")
 	if err != nil {
@@ -163,6 +189,21 @@ func CompactJournalFile(path string, policy CompactionPolicy, now time.Time) (Co
 	writer := bufio.NewWriter(temp)
 	for _, record := range kept {
 		entry := JournalEntry{Version: 1, Operation: OpSeed, At: now.UTC(), Record: &record, Reason: "compacted current state"}
+		if err := entry.Validate(); err != nil {
+			temp.Close()
+			return CompactionResult{}, err
+		}
+		encoded, err := json.Marshal(entry)
+		if err != nil {
+			temp.Close()
+			return CompactionResult{}, err
+		}
+		if _, err := writer.Write(append(encoded, '\n')); err != nil {
+			temp.Close()
+			return CompactionResult{}, err
+		}
+	}
+	for _, entry := range governanceEntries {
 		if err := entry.Validate(); err != nil {
 			temp.Close()
 			return CompactionResult{}, err

@@ -12,8 +12,11 @@ import (
 	"strings"
 	"time"
 
+	"probeverge/internal/cache"
 	"probeverge/internal/fragment"
 	pathspec "probeverge/internal/path"
+	"probeverge/internal/probe"
+	"probeverge/internal/verify"
 )
 
 type API struct {
@@ -39,6 +42,9 @@ func (a API) Handler() (http.Handler, error) {
 	mux.HandleFunc("POST /v1/routes", a.registerRoute)
 	mux.HandleFunc("POST /v1/routes/transition", a.transitionRoute)
 	mux.HandleFunc("POST /v1/probes", a.measure)
+	mux.HandleFunc("POST /v1/probes/receipts", a.submitLateReceipt)
+	mux.HandleFunc("GET /v1/probes/pending", a.pendingProbes)
+	mux.HandleFunc("GET /v1/governance/budgets", a.governanceBudgets)
 	mux.HandleFunc("POST /v1/fragments", a.split)
 	mux.HandleFunc("POST /v1/deliveries", a.deliver)
 	mux.HandleFunc("POST /v1/assemblies/accept", a.accept)
@@ -113,7 +119,23 @@ func (a API) transitionRoute(w http.ResponseWriter, r *http.Request) {
 }
 
 type measureRequest struct {
-	Key pathspec.Key `json:"key"`
+	Key           pathspec.Key `json:"key"`
+	WaitForWindow bool         `json:"wait_for_window,omitempty"`
+}
+
+// measureResponse keeps the historical Proof fields at the top level while
+// adding the governance state, budget and pending attribution.
+type measureResponse struct {
+	probe.Proof
+	State         string                 `json:"state"`
+	EvidenceState string                 `json:"evidence_state"`
+	AlreadyProven bool                   `json:"already_proven,omitempty"`
+	EntryKey      string                 `json:"entry_key,omitempty"`
+	Budget        *BudgetView            `json:"budget,omitempty"`
+	LowPeak       *probe.WindowStatus    `json:"low_peak,omitempty"`
+	Pending       []cache.PendingAttempt `json:"pending,omitempty"`
+	Waited        time.Duration          `json:"waited,omitempty"`
+	Reason        string                 `json:"reason,omitempty"`
 }
 
 func (a API) measure(w http.ResponseWriter, r *http.Request) {
@@ -121,12 +143,76 @@ func (a API) measure(w http.ResponseWriter, r *http.Request) {
 	if !a.decode(w, r, &request) {
 		return
 	}
-	proof, err := a.Service.Measure(r.Context(), request.Key)
+	report, err := a.Service.Probe(r.Context(), request.Key, request.WaitForWindow)
 	if err != nil {
 		writeProblem(w, http.StatusUnprocessableEntity, "measure", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, proof)
+	response := measureResponse{
+		State:         string(report.State),
+		EvidenceState: report.EvidenceState,
+		AlreadyProven: report.AlreadyProven,
+		EntryKey:      report.EntryKey,
+		LowPeak:       report.Window,
+		Pending:       report.Pending,
+		Waited:        report.Waited,
+		Reason:        report.Reason,
+	}
+	if report.Proof != nil {
+		response.Proof = *report.Proof
+	}
+	if report.Budget != nil {
+		remaining, unlimited := report.Budget.Remaining()
+		response.Budget = &BudgetView{
+			EntryKey: report.Budget.EntryKey, Epoch: report.Budget.Epoch,
+			Total: Duration(report.Budget.Total), Consumed: Duration(report.Budget.Consumed),
+			Remaining: Duration(remaining), Unlimited: unlimited, Exhausted: report.Budget.Exhausted(),
+		}
+	}
+	w.Header().Set("X-Probe-State", string(report.State))
+	writeJSON(w, http.StatusOK, response)
+}
+
+type receiptRequest struct {
+	Receipt verify.SignedReceipt `json:"receipt"`
+}
+
+func (a API) submitLateReceipt(w http.ResponseWriter, r *http.Request) {
+	var request receiptRequest
+	if !a.decode(w, r, &request) {
+		return
+	}
+	result, err := a.Service.SubmitLateReceipt(request.Receipt)
+	if err != nil {
+		writeProblem(w, http.StatusUnprocessableEntity, "late_receipt", err)
+		return
+	}
+	status := http.StatusOK
+	if !result.Accepted {
+		status = http.StatusConflict
+	}
+	writeJSON(w, status, result)
+}
+
+func (a API) pendingProbes(w http.ResponseWriter, r *http.Request) {
+	key := pathspec.Key{
+		RouteID: r.URL.Query().Get("route_id"),
+		Source:  r.URL.Query().Get("source"),
+		Target:  r.URL.Query().Get("target"),
+		Family:  pathspec.Family(r.URL.Query().Get("family")),
+	}
+	if err := key.Validate(); err != nil {
+		writeProblem(w, http.StatusBadRequest, "invalid_key", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"entry_key": key.Canonical(),
+		"pending":   a.Service.PendingAttempts(key),
+	})
+}
+
+func (a API) governanceBudgets(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"accounts": a.Service.GovernanceAccounts()})
 }
 
 type dataRequest struct {

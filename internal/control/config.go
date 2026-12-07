@@ -23,15 +23,26 @@ func (d *Duration) UnmarshalJSON(data []byte) error {
 		*d = 0
 		return nil
 	}
-	var raw string
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return errors.New("duration must be a string such as 250ms or 10m")
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) > 0 && trimmed[0] == '"' {
+		var raw string
+		if err := json.Unmarshal(data, &raw); err != nil {
+			return errors.New("duration must be a string such as 250ms or 10m")
+		}
+		value, err := time.ParseDuration(raw)
+		if err != nil {
+			return err
+		}
+		*d = Duration(value)
+		return nil
 	}
-	value, err := time.ParseDuration(raw)
-	if err != nil {
-		return err
+	// Also accept a bare JSON number interpreted as nanoseconds, matching
+	// time.Duration's native JSON encoding.
+	var nanos int64
+	if err := json.Unmarshal(trimmed, &nanos); err != nil {
+		return errors.New("duration must be a string such as 250ms or a nanosecond number")
 	}
-	*d = Duration(value)
+	*d = Duration(time.Duration(nanos))
 	return nil
 }
 
@@ -95,6 +106,55 @@ type RouteConfig struct {
 	EvidenceTTL       Duration                 `json:"evidence_ttl"`
 	Listen            string                   `json:"listen,omitempty"`
 	Actions           []pathspec.PlannedAction `json:"actions,omitempty"`
+	Governance        *GovernanceConfig        `json:"governance,omitempty"`
+}
+
+// LowPeakWindowConfig is the JSON/string-duration friendly form of one daily
+// low-peak window. Clock strings are "HH:MM" or "HH:MM:SS".
+type LowPeakWindowConfig struct {
+	Start string `json:"start"`
+	End   string `json:"end"`
+	Days  []int  `json:"days,omitempty"`
+}
+
+type LowPeakConfig struct {
+	Enabled  bool                  `json:"enabled"`
+	Timezone string                `json:"timezone,omitempty"`
+	Windows  []LowPeakWindowConfig `json:"windows"`
+}
+
+// GovernanceConfig configures the per-route probe time budget and low-peak
+// gate. All durations use the same string form as the rest of the config
+// (for example "2s" or "250ms").
+type GovernanceConfig struct {
+	ProbeTimeBudget   Duration       `json:"probe_time_budget,omitempty"`
+	LateReceiptWindow Duration       `json:"late_receipt_window,omitempty"`
+	WaitForWindow     bool           `json:"wait_for_window,omitempty"`
+	MaxWait           Duration       `json:"max_wait,omitempty"`
+	LowPeak           *LowPeakConfig `json:"low_peak,omitempty"`
+}
+
+// Policy converts the transport-friendly configuration into the probe domain
+// policy and validates it.
+func (c GovernanceConfig) Policy() (probe.GovernancePolicy, error) {
+	policy := probe.GovernancePolicy{
+		Budget:            time.Duration(c.ProbeTimeBudget),
+		LateReceiptWindow: time.Duration(c.LateReceiptWindow),
+		WaitForWindow:     c.WaitForWindow,
+		MaxWait:           time.Duration(c.MaxWait),
+	}
+	if c.LowPeak != nil {
+		policy.LowPeak = probe.LowPeakPolicy{Enabled: c.LowPeak.Enabled, Timezone: c.LowPeak.Timezone}
+		for _, window := range c.LowPeak.Windows {
+			policy.LowPeak.Windows = append(policy.LowPeak.Windows, probe.LowPeakWindow{
+				Start: window.Start, End: window.End, Days: append([]int(nil), window.Days...),
+			})
+		}
+	}
+	if err := policy.Validate(); err != nil {
+		return probe.GovernancePolicy{}, err
+	}
+	return policy, nil
 }
 
 func DefaultFileConfig() FileConfig {
@@ -174,6 +234,11 @@ func (c FileConfig) Validate() error {
 		if _, err := pathspec.NewActionPlan(route.Actions); err != nil {
 			return fmt.Errorf("routes[%d]: %w", i, err)
 		}
+		if route.Governance != nil {
+			if _, err := route.Governance.Policy(); err != nil {
+				return fmt.Errorf("routes[%d] governance: %w", i, err)
+			}
+		}
 	}
 	return nil
 }
@@ -215,7 +280,13 @@ func (c FileConfig) Start(now func() time.Time) (*Service, []RouteView, error) {
 	}
 	views := make([]RouteView, 0, len(c.Routes))
 	for _, route := range c.Routes {
-		view, err := service.RegisterRoute(RegisterRouteRequest{Definition: route.Definition(now().UTC()), Listen: route.Listen, Actions: route.Actions})
+		var governance *GovernanceConfig
+		if route.Governance != nil {
+			governance = route.Governance
+		}
+		view, err := service.RegisterRoute(RegisterRouteRequest{
+			Definition: route.Definition(now().UTC()), Listen: route.Listen, Actions: route.Actions, Governance: governance,
+		})
 		if err != nil {
 			service.Close()
 			return nil, nil, err

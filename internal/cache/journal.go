@@ -15,12 +15,16 @@ import (
 type JournalOperation string
 
 const (
-	OpSeed       JournalOperation = "seed"
-	OpOutcome    JournalOperation = "outcome"
-	OpPublish    JournalOperation = "publish"
-	OpInvalidate JournalOperation = "invalidate"
-	OpPin        JournalOperation = "pin"
-	OpUnpin      JournalOperation = "unpin"
+	OpSeed           JournalOperation = "seed"
+	OpOutcome        JournalOperation = "outcome"
+	OpPublish        JournalOperation = "publish"
+	OpInvalidate     JournalOperation = "invalidate"
+	OpPin            JournalOperation = "pin"
+	OpUnpin          JournalOperation = "unpin"
+	OpBudgetUpsert   JournalOperation = "budget_upsert"
+	OpBudgetCharge   JournalOperation = "budget_charge"
+	OpPendingOpen    JournalOperation = "pending_open"
+	OpPendingResolve JournalOperation = "pending_resolve"
 )
 
 type JournalEntry struct {
@@ -31,6 +35,8 @@ type JournalEntry struct {
 	Evidence   *Evidence        `json:"evidence,omitempty"`
 	Reason     string           `json:"reason,omitempty"`
 	DeliveryID string           `json:"delivery_id,omitempty"`
+	Budget     *BudgetAccount   `json:"budget,omitempty"`
+	Pending    *PendingAttempt  `json:"pending,omitempty"`
 }
 
 func (e JournalEntry) Validate() error {
@@ -39,14 +45,28 @@ func (e JournalEntry) Validate() error {
 	}
 	switch e.Operation {
 	case OpSeed, OpOutcome, OpPublish, OpInvalidate, OpPin, OpUnpin:
+		if e.At.IsZero() || e.Record == nil {
+			return errors.New("journal entry time and record are required")
+		}
+		if err := e.Record.Validate(); err != nil {
+			return fmt.Errorf("journal record: %w", err)
+		}
+	case OpBudgetUpsert, OpBudgetCharge:
+		if e.At.IsZero() || e.Budget == nil {
+			return errors.New("budget journal entry requires time and budget")
+		}
+		if err := e.Budget.Validate(); err != nil {
+			return fmt.Errorf("journal budget: %w", err)
+		}
+	case OpPendingOpen, OpPendingResolve:
+		if e.At.IsZero() || e.Pending == nil {
+			return errors.New("pending journal entry requires time and pending attempt")
+		}
+		if err := e.Pending.Validate(); err != nil {
+			return fmt.Errorf("journal pending attempt: %w", err)
+		}
 	default:
 		return fmt.Errorf("unknown journal operation %q", e.Operation)
-	}
-	if e.At.IsZero() || e.Record == nil {
-		return errors.New("journal entry time and record are required")
-	}
-	if err := e.Record.Validate(); err != nil {
-		return fmt.Errorf("journal record: %w", err)
 	}
 	return nil
 }
@@ -141,6 +161,19 @@ func (j *FileJournal) Append(entry JournalEntry) error {
 	return nil
 }
 
+// ReadEntries reads and validates every journal entry from the file. It is
+// used for startup recovery of both evidence records and governance state.
+func (j *FileJournal) ReadEntries() ([]JournalEntry, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	file, err := os.Open(j.path)
+	if err != nil {
+		return nil, fmt.Errorf("open journal %s: %w", j.path, err)
+	}
+	defer file.Close()
+	return ReadJournal(file)
+}
+
 func ReadJournal(reader io.Reader) ([]JournalEntry, error) {
 	scanner := bufio.NewScanner(reader)
 	buffer := make([]byte, 64*1024)
@@ -176,6 +209,11 @@ func ReplayJournal(entries []JournalEntry) ([]Record, error) {
 			return nil, fmt.Errorf("entry %d time moves backwards", i)
 		}
 		previous = entry.At
+		if entry.Record == nil {
+			// Governance-only entries (budgets and pending attempts) are
+			// replayed by Governance.ApplyEntry, not into the record map.
+			continue
+		}
 		key := recordKey(entry.Record.Identity)
 		if old, ok := latest[key]; ok && entry.Record.UpdatedAt.Before(old.UpdatedAt) {
 			return nil, fmt.Errorf("entry %d regresses record %s", i, key)

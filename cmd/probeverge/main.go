@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -77,6 +78,8 @@ func serve(args []string) error {
 	journalPath := flags.String("journal", "", "optional evidence journal path")
 	autoRoute := flags.Bool("auto-route", true, "register a demo loopback route at startup")
 	maxDatagram := flags.Int("route-max", 1437, "demo route maximum datagram")
+	probeBudget := flags.Duration("probe-budget", 0, "per-route cumulative active-probe time budget (e.g. 2s); 0 disables")
+	lowPeakWindow := flags.String("low-peak-window", "", "daily UTC low-peak window for active probing as HH:MM-HH:MM (e.g. 02:00-05:00)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -107,11 +110,42 @@ func serve(args []string) error {
 	}
 	defer service.Close()
 	if *autoRoute {
-		if _, err := service.RegisterRoute(control.RegisterRouteRequest{Definition: defaultDefinition(*maxDatagram)}); err != nil {
+		governance, err := defaultGovernance(*probeBudget, *lowPeakWindow)
+		if err != nil {
+			return err
+		}
+		if _, err := service.RegisterRoute(control.RegisterRouteRequest{
+			Definition: defaultDefinition(*maxDatagram), Governance: governance,
+		}); err != nil {
 			return err
 		}
 	}
 	return runHTTP(service, *listen, 10*time.Second, 16<<20)
+}
+
+// defaultGovernance builds the optional per-route governance contract from
+// serve flags. A zero budget and empty window mean the baseline behavior
+// (unlimited probing, no low-peak restriction).
+func defaultGovernance(budget time.Duration, window string) (*control.GovernanceConfig, error) {
+	if budget <= 0 && strings.TrimSpace(window) == "" {
+		return nil, nil
+	}
+	config := &control.GovernanceConfig{ProbeTimeBudget: control.Duration(budget)}
+	if strings.TrimSpace(window) != "" {
+		parts := strings.Split(strings.TrimSpace(window), "-")
+		if len(parts) != 2 {
+			return nil, fmt.Errorf("low-peak-window must be HH:MM-HH:MM, got %q", window)
+		}
+		config.LowPeak = &control.LowPeakConfig{
+			Enabled:  true,
+			Timezone: "UTC",
+			Windows:  []control.LowPeakWindowConfig{{Start: strings.TrimSpace(parts[0]), End: strings.TrimSpace(parts[1])}},
+		}
+	}
+	if _, err := config.Policy(); err != nil {
+		return nil, fmt.Errorf("invalid probe governance flags: %w", err)
+	}
+	return config, nil
 }
 
 func runHTTP(service *control.Service, listen string, requestTimeout time.Duration, maxBodyBytes int64) error {

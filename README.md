@@ -34,7 +34,10 @@ The server starts one default route unless `--auto-route=false` is supplied. Its
 | `GET /v1/routes` | active definitions plus any current evidence |
 | `POST /v1/routes` | create an isolated loopback router from a path definition and optional failure plan |
 | `POST /v1/routes/transition` | increment a logical route generation and invalidate unreferenced old evidence |
-| `POST /v1/probes` | measure the current route and publish a safe datagram |
+| `POST /v1/probes` | measure the current route under its per-route budget/low-peak policy and publish a safe datagram |
+| `POST /v1/probes/receipts` | submit a late signed receipt for an attributed pending attempt |
+| `GET /v1/probes/pending` | list unresolved attempts for a logical entry (`route_id/source/target/family` query) |
+| `GET /v1/governance/budgets` | list durable per-entry probe time budgets |
 | `POST /v1/fragments` | split base64 bytes using current proof without delivering them |
 | `POST /v1/deliveries` | split and feed the frames through the production assembly path |
 | `POST /v1/assemblies/accept` | accept one frame and return coverage or a precise rejection |
@@ -67,6 +70,80 @@ Path identity includes family, route ID and logical source/target. A generation 
 
 Fragmentation subtracts the route family, transport and application header budgets from the published datagram. The receiver checks the same published budget, path digest and generation before accepting the payload. Coverage is an ordered set of non-overlapping half-open byte intervals. A message completes only when the union is exactly `[0,total)` and the assembled SHA-256 matches the declared message digest. Repeated identical frames are idempotent; a repeated offset with different bytes and any partial overlap are rejected without changing coverage.
 
+## Per-route probe budgets and low-peak windows
+
+Some loopback routes are fully verifiable, but the same logical entry is only
+allowed to send **active** probes during a low-peak window. ProbeVerge models
+this as a per-route governance contract attached when a route is registered
+or configured:
+
+```json
+"governance": {
+  "probe_time_budget": "2s",
+  "late_receipt_window": "2m",
+  "wait_for_window": false,
+  "max_wait": "30s",
+  "low_peak": {
+    "enabled": true,
+    "timezone": "UTC",
+    "windows": [{"start": "01:00", "end": "06:00", "days": [1, 2, 3, 4, 5]}]
+  }
+}
+```
+
+- `probe_time_budget` is the cumulative active-probe time allowance for one
+  **logical entry** (the generation-independent `family|route_id|source|target`
+  key). Measured attempt time is deducted as probes run; `0` (the default)
+  means unlimited. Distinct entries own separate ledgers and never deduct from
+  each other; a generation transition of the same logical entry carries the
+  remaining budget forward.
+- `low_peak.windows` are daily recurring `HH:MM`/`HH:MM:SS` windows in the
+  configured timezone (empty timezone is UTC); a start later than the end
+  wraps past midnight, and optional `days` use `0=Sunday..6=Saturday`. When the
+  gate is closed, `POST /v1/probes` returns `state: "low_peak_closed"` without
+  sending a packet. With `wait_for_window: true` the call blocks until a window
+  opens, bounded by `max_wait` and the request context; a timeout yields
+  `state: "window_wait_timeout"`.
+- A route whose current generation already has converged verified evidence is
+  answered `state: "proven", already_proven: true` with **zero new attempts and
+  zero budget charge**. Waiting for a window likewise never records the
+  already-published value as new evidence.
+- When the budget is reached the run stops with `state: "budget_exhausted"` and
+  every attempt whose receipt had not arrived is retained as a durable
+  **pending attempt** carrying entry, exact generation, attempt number, nonce,
+  probed size, phase, budget epoch and a validity deadline. The budget ledger
+  and pending registry are journaled (`budget_upsert`, `budget_charge`,
+  `pending_open`, `pending_resolve`); on restart with the same journal file the
+  service replays them and **continues spending the original remaining
+  budget**, with the same pending attribution available.
+- A late receipt is accepted through `POST /v1/probes/receipts` only when its
+  nonce matches an open pending attempt, its HMAC and path/generation/nonce/
+  size bindings verify, its sequence was not already counted, and the attempt
+  is still inside its validity window and belongs to the current generation.
+  A valid late receipt is counted once (the original attempt number is kept in
+  `evidence.original_attempt`), advances the proof interval, and marks the
+  pending `accepted`; duplicates return HTTP 409, expired/tampered/superseded
+  receipts are rejected and mark the pending `expired`/`invalid`.
+- The shard interface makes the distinction explicit: `POST /v1/fragments`
+  and `POST /v1/deliveries` responses carry `evidence_state` as `"proven"`
+  (trusted `ack`/`too_big` evidence exists for the generation) or
+  `"pending_probe"` (only the conservative seed or unresolved work), plus
+  `converged` and `pending_count`. A never-measured route can still be
+  fragmented with the conservative seed, and the response labels that budget
+  as pending rather than verified. `GET /v1/routes` includes the same
+  projection under `governance` (policy, budget remaining/exhausted, window
+  status, evidence state and pending attempts).
+
+The default `probeverge serve` auto-route accepts the same controls as flags:
+
+```text
+probeverge serve --listen 127.0.0.1:8088 --journal var/journal.jsonl \
+  --probe-budget 2s --low-peak-window 02:00-05:00
+```
+
+`configs/governed.json` is a runnable two-route example with separate budgets
+and a low-peak window.
+
 ## Evidence persistence and old material
 
 The optional `--journal` flag writes one JSON object per state transition, opens it with owner-only permissions and synchronizes each append before publishing the new in-memory record. Snapshots use an atomic temporary-file rename.
@@ -91,8 +168,8 @@ The deliberately small capacity creates more than sixty-five thousand frames and
 ## Repository map
 
 - `internal/path`: route identity, generation registry, loopback UDP router and deterministic action plans.
-- `internal/probe`: expansion/narrowing strategy, loss budget, bound transitions and per-path single-flight service.
-- `internal/cache`: evidence invariants, durable journal, v1 migration, v2 snapshots and delivery leases.
+- `internal/probe`: expansion/narrowing strategy, loss budget, bound transitions, per-path single-flight service, per-route time budgets, low-peak windows and late-receipt settlement.
+- `internal/cache`: evidence invariants, durable journal, v1 migration, v2 snapshots, delivery leases, the per-entry budget ledger and pending-attempt registry.
 - `internal/fragment`: byte-range frame contract, binary encoding, budget calculation and splitter.
 - `internal/assembly`: interval index, bounded message state, duplicate/overlap behavior and cleanup.
 - `internal/verify`: HMAC receipt binding, key rotation, fragment policy and final digest checks.
